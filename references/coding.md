@@ -5,6 +5,7 @@ Applies to: feature work, bugfixes, refactors, algorithms/performance, API, UI, 
 ## The five checks (in order; you may not call it done before all pass)
 
 Order aligns with `LOCK`: **write all tests at once → lock → implement → mutate only after green**.
+Adding Gate 1/2 tests later breaks `LOCK`, mutating a Red state proves nothing, and `NotImplementedError` stubs prove zero assertion strength (why stub/PASS-baseline 0A requires per-function 0B mutations even on Tier 2).
 
 ### 1. Write all acceptance and lock (Gate 0A)
 
@@ -40,7 +41,7 @@ Use PBT (`Hypothesis`, `fast-check`, `proptest`) or fixed-`seed` random generati
 **Independent verification (Gate 1 dynamic path):**
 - **Brute-force oracle**: compare complex/optimised impl against a 5–10 line obviously-correct slow oracle over large random input — 100% identical.
 - **Cross-layer real state**: never assert only `200 OK` or a mock return; query real test DB, FS, git state, or headless browser DOM.
-- **Cross-layer contract parity**: never hand-write guessed mock JSON; share one machine-readable schema (OpenAPI/Protobuf/Zod/Pydantic) or take the fixture from the producer's real output so `S_producer ⊆ S_consumer`.
+- **Cross-layer contract parity**: never hand-write guessed mock JSON; share one machine-readable schema (OpenAPI/Protobuf/Zod/Pydantic) or take the fixture from the producer's real output so `S_producer ⊆ S_consumer` (stops "both sides green, broken when joined").
 
 ### 4. Existing regression
 
@@ -54,9 +55,9 @@ Run related existing suites before Gate 0B so mutations never run on a regressio
 
 ## Performance-specific
 
-- **Empirical asymptotics**: measure `alpha = log10(T(10N) / T(N))` — `O(1)`/`O(log N)`: `alpha <= 0.25` (for sub-ms calls, time a fixed batch of `K` lookups per trial so a single trial takes `>= 10ms` as `N -> 10N`); `O(N)`/`O(N log N)`: `0.85 <= alpha <= 1.30`; `O(N²)`: `alpha ≈ 2.0`.
+- **Empirical asymptotics**: measure `alpha = log10(T(10N) / T(N))` — `O(1)`/`O(log N)`: `alpha <= 0.25` (for sub-ms calls, time a fixed batch of `K` lookups per trial so a single trial takes `>= 10ms` as `N -> 10N`); `O(N)`/`O(N log N)`: `0.85 <= alpha <= 1.30` (tolerates cache spill while separating from quadratic); `O(N²)`: `alpha ≈ 2.0`.
 - **Anti-noise**: warm up first; `>= 5` iterations/size, take **median**; single trial `>= 10ms`; report p50 and IQR (p25–p75).
-- **Constant-factor**: counterbalanced interleaved `AB / BA` (`>= 5` pairs) on frozen inputs; require `p25(d_i) > 0` and `median(d_i) > max(IQR(d_i), 5%)` where `d_i = (T_old,i - T_new,i) / T_old,i`.
+- **Constant-factor** (defeats thermal throttling): counterbalanced interleaved `AB / BA` (`>= 5` pairs) on frozen inputs; require `p25(d_i) > 0` and `median(d_i) > max(IQR(d_i), 5%)` where `d_i = (T_old,i - T_new,i) / T_old,i`.
 
 ## Concurrency-specific
 

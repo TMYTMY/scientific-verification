@@ -60,6 +60,8 @@ Never claim machine verification for a non-decidable claim, and never push a dec
 
 ## Step 2: set the tier (how deep) and the start rule (whether to ask)
 
+Two independent axes; do not conflate them.
+
 ### Axis 1: verification depth (by blast radius)
 
 | Tier | Scope | Mandatory gates |
@@ -93,6 +95,8 @@ Human owns the manifest (propose changes, never edit in-task). Static gate, full
 
 ### Gate 0: falsifiability and non-invasive lock (0A before impl, 0B after green)
 
+A test that always passes carries zero information: the verifier must first prove it can report failure, and locking must not smear git history, touch user work, or trip hooks.
+
 **Gate 0A (before implementation):**
 1. Run `python <skill>/harness/run.py snapshot` (`BASE`, `PRE_STATUS`, `PRE_HASHES`, scratch exclude, manifest). **Never reset, stash-push, revert, or clean pre-existing work.**
 2. Write all Gate 0/1/2 acceptance tests or audit scripts/SQL in one pass and prove pre-lock behaviour by task type:
@@ -110,10 +114,12 @@ Run only once impl is complete and green. Record raw-byte `PRE` (`git hash-objec
 
 Cross-check logic/numbers via **two independent mechanisms**:
 - ✅ Optimised impl vs brute-force oracle; static+dynamic checks; API vs real DB/FS state; two queries from different sources/granularities
-- ❌ Running same test/SQL twice; mocking the SUT; copying impl into test; unverified prior output; formal-only checks (`HTTP 200`, non-empty output, 0 exceptions without structure/invariants)
+- ❌ Running same test/SQL twice (proves stability, not correctness); mocking the SUT; copying impl into test; unverified prior output; formal-only checks (`HTTP 200`, non-empty output, 0 exceptions without structure/invariants)
 - ⚠️ **Common-source bias**: shared broken intermediate table or buggy helper proves nothing; `>= 1` path must differ in source, granularity, or mechanism.
 
-### Gate 2: invariants and properties (`∀x ∈ D`)
+### Gate 2: invariants and properties
+
+Single samples are easy to hit by luck or hardcode; verify domain-wide relations `∀x ∈ D`:
 
 - **Algebraic**: idempotence `f(f(x)) = f(x)`, reversibility `decode(encode(x)) = x`, conservation (total = sum of parts; resource leak `Δ = 0`)
 - **Metamorphic** (when no reference answer exists): `f(shuffle(x)) = f(x)`; tightening filter shrinks result `|f(S, P∧Q)| <= |f(S, P)|`

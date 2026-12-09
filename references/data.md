@@ -4,6 +4,8 @@ Applies to: reports, sheets, dashboards, SQL results, reconciliation, metric aud
 
 ## Gate 0: how a data task is falsified and locked (0A pre-lock, 0B post-green)
 
+Data tasks may lack unit tests; falsification means proving your **audit script / acceptance SQL catches real errors**:
+
 - **Gate 0A (controls & 3-artifact `LOCK`)**:
   - **Positive control**: inject `>= 1` known-bad row into `--input-snapshot` (excluded category, dup PK, `NULL`, out-of-range date) → audit must `exit 1` or pinpoint it.
   - **Negative control**: known-good historical baseline day → audit must `exit 0` with 0 false alarms.
@@ -39,6 +41,8 @@ Compute every key number via **two independent paths** (e.g. summary vs line-ite
 - **Template sedimentation**: store newly approved metric definitions per [SKILL.md](../SKILL.md) Step 2 Axis 2.
 
 ## The six data traps checklist (every item on Tier 1/2; write "N/A + reason" when not applicable)
+
+These six are where data work fails most often and a surface total hides the bug:
 
 ### 1. Granularity and JOIN fan-out
 Verify dimension join-key uniqueness and `LEFT JOIN` row-count conservation (`after_join == before_join`):
