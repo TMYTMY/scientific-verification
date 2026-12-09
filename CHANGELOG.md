@@ -2,6 +2,60 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
+## v3.6.0
+
+### Changed — the decidable checks are now an executable harness, not prose
+
+- New [harness/](./harness/README.md): `run.py snapshot` (BASE / PRE_STATUS / PRE_HASHES, scratch exclude),
+  `run.py lock` (raw-byte LOCK digest), `run.py check` (LOCK, pre-existing user files, blast radius, added escape
+  hatches, net-removed assertions, manifest vs `HEAD` + direct Tier 1 files) and `run.py selftest`. Exit `0`/`1`/`2`,
+  `--json` report, Python 3.8+ stdlib only. Every report lists what it does **not** cover.
+- `SKILL.md`, `references/coding.md`, `references/data.md` and `references/scoped-tiering.md` now call the harness
+  instead of carrying the commands. The three anti-cheat one-liners (about 6,600 characters) are gone from
+  `coding.md`; it shrank from 22.7k to about 15.8k characters. The judgement prose (Gate 0A task types, Gate 0B,
+  Gates 1–3, self-healing, HITL) is unchanged. New [references/manual-fallback.md](./references/manual-fallback.md)
+  holds the by-hand snapshot/LOCK/manifest steps for installs without the harness.
+
+### Added — a locked defect corpus, so "does it catch anything" is a number
+
+- [harness/mutants/cases.py](./harness/mutants/cases.py): 94 cases (73 planted defects, 21 clean controls), locked by
+  hash in `mutants/LOCK` before any check was written. 44 come from defects this CHANGELOG records; 29 were found
+  while building the harness. One case (A44, `@ts-nocheck`) was added after review, logged with its reason.
+- `selftest`: corpus plus 23 end-to-end scenarios (LOCK under `autocrlf`, dirty worktree with stash BASE, unborn HEAD,
+  manifest HEAD-vs-BASE and staged/untracked/TODO states, the full CLI loop) in about 2 s.
+- `selftest --meta`: 19 harness mutants re-introduce historical defects into a copy of the harness; all are killed.
+  One equivalent mutant (dropping `core.quotepath=false`, harmless because every path-carrying call uses `-z`) is
+  documented and not counted.
+- `backtest.py` replays every published one-liner version over the corpus; `bench.py` times old vs new.
+
+### Fixed — scanner quality (measured in [harness/BACKTEST.md](./harness/BACKTEST.md))
+
+- Whole-file, per-language tokenising replaces the line-level stripper: no more false alarms from multi-line
+  docstrings, `/* */` blocks, template literals or strings that mention a directive; TypeScript `#private` fields and
+  Python `//` floor division no longer hide code from the scan.
+- New rules: Mocha `this.skip()`, `SkipTest`, JUnit `@Disabled`/`@Ignore`, xUnit `Skip =`, `cast(Any, ...)`,
+  `# mypy: ignore-errors`, `pylint: disable`, `# nosec`, `// NOLINT`, `@SuppressWarnings`/`@Suppress`,
+  `#pragma warning disable`, rubocop/swiftlint/deno-lint disables, config weakening (`"strict": false`,
+  `"noImplicitAny": false`, `ignore_errors = True`), `assertTrue(True)`, `pragma: no branch`; removed `Assert.*`,
+  `debug_assert!` and `pytest.raises` now count as removed assertions; `expect(` needs a word boundary.
+- A test file moved without `git add` is paired with its new copy instead of counted as deleted assertions.
+- Prose files (`.md`, `.rst`, `.txt`) are skipped and listed; `--include-docs` scans them.
+- Result on the corpus: v3.5.1 caught 47/73 with 8/21 false alarms; v3.6 catches 73/73 with 0/21. On the 44
+  CHANGELOG-derived cases both score 44/44; the whole gain is on the 29 self-authored cases.
+
+### Faster
+
+- One `git diff` instead of two, `ls-files` overlapped with it, blobs fetched and files read only when their patch
+  lines can match a rule, each file split and tokenised once, worktree root found without a `git` process.
+  Median `check` vs the three v3.5.1 scans: 615 vs 962 ms (400 files, 200 changed) and 243 vs 402 ms (60 files,
+  5 changed), while also checking LOCK, PRE_HASHES and the manifest.
+
+### Known limits
+
+- Corpus and rules share an author; no real delivery has been scanned yet, so the false-alarm rate on real diffs is
+  unknown. Collect it per `check` run before quoting one.
+- Still regex rules over tokenised lines, not a parser. Gate 0B mutation is still manual.
+
 ## v3.5.1
 
 ### Fixed — dirty-worktree manifest bypass, untracked `PRE_STATUS` protection, and `git stash create` edge cases

@@ -3,9 +3,9 @@
 Applies to: feature work, bugfixes, refactors, algorithms/performance, API, UI, CLI, automation scripts, and the code
 half of mixed tasks (DAG/ETL/export programs).
 Shared rules (three claim types, two-axis tiering, four gates, Task Card, bounded self-healing, HITL) live in
-[SKILL.md](../SKILL.md); this file covers coding specifics only. The full commands for `PRE` revert verification, the
-`LOCK` fingerprint and the `.git/info/exclude` setup stay in [SKILL.md](../SKILL.md) Gate 0A / Gate 0B / Gate 3 and are
-not repeated here.
+[SKILL.md](../SKILL.md); this file covers coding specifics only. Snapshot, `LOCK`, scratch exclude, blast radius and
+the anti-cheat scans are `harness/run.py` commands (see [SKILL.md](../SKILL.md) "The harness"); the `PRE` revert
+sequence stays in [SKILL.md](../SKILL.md) Gate 0B. None of it is repeated here.
 
 ## The five checks (in order; you may not call it done before all pass)
 
@@ -21,7 +21,7 @@ real state, schema parity) and Gate 2 (invariants, stateful PBT, boundary matrix
 - **Bugfix (Red → Green)**: run the reproduction test first and keep the FAIL stdout; confirm the failure reason matches the target bug description (not `ImportError`, a wrong path, or a syntax typo; if the fix introduces a new symbol/parameter/exception imported by the test, add only that minimal stub signature first); it turns green only after the fix.
 - **New code feature**: define minimal target stubs/signatures so imports and types resolve, then run once to confirm clean test collection and semantic Red (`AssertionError` / `NotImplementedError`); because a `NotImplementedError` stub proves zero bits of assertion sensitivity, Gate 0B must mutate `>= 1` core line per new function or acceptance requirement even on Tier 2 (for standalone verifier/audit scripts, run both positive and negative data controls up front).
 - **Refactor / performance**: for in-place refactors, run equivalence / oracle tests against the existing implementation before editing — they must **PASS** to lock a valid baseline (and Gate 0B must mutate `>= 1` core line per refactored function). For structural refactors (moving modules, renaming symbols, changing signatures without compatibility re-exports), either lock a golden output fixture from the old code before editing or resolve `old_path → new_path` dynamically via `importlib` inside the locked test so `LOCK` stays untouched after the move.
-- **Fingerprint lock**: record `LOCK` with `git hash-object --no-filters <test files...>` (or Python SHA-256). **Do not create a failing WIP git commit just to lock them.**
+- **Fingerprint lock**: `run.py lock <test files...>` (raw-byte hash, same as `git hash-object --no-filters`). **Do not create a failing WIP git commit just to lock them.**
 
 ### 2. Implement, then the static gate
 
@@ -76,9 +76,10 @@ Run the related existing suites before Gate 0B so mutations never run against an
   1. Record `PRE` with `git hash-object --no-filters <impl file>` (or SHA-256).
   2. Break one line (`>` → `>=`, invert a condition, return a constant early, delete a SQL exclusion) — with `PYTHONDONTWRITEBYTECODE=1` / clean `__pycache__` for Python — and confirm the test fails immediately.
   3. Undo that exact 1-line edit via editor or backup (**never** `git checkout` / `git restore`, which wipes uncommitted implementation and dirty user edits), require the hash `== PRE`, re-run green, and re-verify `LOCK` is unchanged (full sequence in [SKILL.md](../SKILL.md) Gate 0B).
-- **Blast radius, both checks** (`git diff` does not see files that were never `git add`ed, nor untracked contents when `BASE` came from `git stash create`, so run both):
-  1. `git diff --stat <BASE>` (when `BASE != N/A`; `BASE` = the pre-work commit, or a `git stash create` snapshot when tracked files were dirty): confirm tracked changes only cover this task.
-  2. `git -c core.quotepath=false status --porcelain -uall` and `PRE_HASHES`: compare against `PRE_STATUS` and `PRE_HASHES`, confirming **no unrelated untracked files were added** (including inside subdirectories) and **no pre-existing user file (tracked or untracked) was deleted, overwritten, or reverted**. One-off verification scripts belong in `.agents/scratch/` (setup in [SKILL.md](../SKILL.md) Gate 3); a Tier 1 verification script is a deliberate new asset and must be called out in the report.
+- **Blast radius**: `run.py check` lists every changed tracked file and every new untracked file since `BASE` (the
+  `worktree` check), and fails if any pre-existing user file in `PRE_HASHES` was deleted or overwritten. Deciding
+  that the list "only covers this task" is yours: read it. One-off verification scripts belong in `.agents/scratch/`
+  (excluded by `snapshot`); a Tier 1 verification script is a deliberate new asset and must be called out in the report.
 - **Zero leftover debug traces**: no `print`, `console.log`, `debugger`, or large commented-out blocks in the diff.
 
 ## Performance-specific
@@ -125,20 +126,26 @@ Violating any one of these voids the whole verification:
 4. **Never edit or delete a locked acceptance file**: before delivery, re-run `git hash-object --no-filters` (or SHA-256)
    and confirm it matches the `LOCK` taken at the start.
 
-**Pre-delivery anti-cheat self-scan** (run all three; `exit 0` means clean, or every hit must be explained in the report):
+**Pre-delivery anti-cheat self-scan**: `python <skill>/harness/run.py check` (exit `0` = clean; otherwise every hit
+is listed as `path:line [rule] text` and must be fixed or explained one by one). It scans only what the agent changed
+since `BASE` (tracked diff plus new untracked files; the user's pre-existing dirty and untracked files are skipped
+when unchanged) for three things:
 
-```bash
-# 1) Scan added (+) lines relative to BASE (handles non-ASCII paths & UTF-16 BOM; ignores removed tech debt; prints file + line, exit 1)
-python -c "import difflib,pathlib,re,subprocess,sys;sys.stdout.reconfigure(encoding='utf-8',errors='replace');pa=re.compile(r'(?:@|\b(?:pytest|unittest|mark|test|it|describe|context|suite)\.)skip(?:If|Unless|if)?\b|\b(?:pytest\.)?importorskip\s*\(|\.\s*skipTest\s*\(|(?:^|[^.\w])skip\s*\(\s*(?:[\x27\x22\)]|reason\s*=)|\bx(?:it|test|describe)\s*\(|\b(?:[tb]\.Skip|Skip(?:Now|f))\s*\(|\b(?:xfail|expectedFailure)\b|\b(?:test|it|describe)\.(?:failing|fixme)\b|\.(?:only|todo)\s*\(|#\s*type:\s*ignore|pyright:\s*ignore|ts-ignore|ts-nocheck|ts-expect-error|eslint-disable|biome-ignore|#(?:\s*(?:ruff|flake8)\s*:)?\s*noqa\b|//\s*(?:nolint|lint:ignore)\b|/\*\s*nolint\b|pragma:\s*no\s*cover|#\x21?\[\s*(?:ignore\b|allow\s*\(|expect\s*\(|cfg_attr\s*\([^]]*\b(?:allow|expect)\s*\()');pc=re.compile(r'\bas\s+any\b|\bas\s+unknown\s+as\b|(?:^|[^.\w])<\s*any\s*>\s*[\w(\x24\[{\x27\x22]|\bassert\s+True\b|\bexpect\s*\(\s*true\s*\)\s*\.\s*to(?:Be|Equal)\s*\(\s*true\s*\)');sc=lambda s:re.sub(r'^\s*\*+\s+[A-Za-z].*','',re.sub(r'(\x22(?:\x5c.|[^\x22\x5c])*\x22|\x27(?:\x5c.|[^\x27\x5c])*\x27)|(?://|#).*',lambda m:'\x22\x22' if m.group(1) else '',s));hit=lambda s:bool(pa.search(s) or pc.search(sc(s)));dec=lambda b:b.decode('utf-16' if b[:2] in (b'\xff\xfe',b'\xfe\xff') else 'utf-8-sig',errors='replace').splitlines();base=sys.argv[1];diff=subprocess.check_output(['git','-c','core.quotepath=false','diff','-U0',base],text=True,encoding='utf-8',errors='replace');f='';pf=lambda l:(t:=l[4:].strip('\x22')) and (t[2:] if t.startswith('b/') else t);hits=[(f:=pf(l)) and '' if l.startswith('+++ ') else f'{f}: {l}' for l in diff.splitlines() if l.startswith('+++ ') or (l.startswith('+') and not l.startswith('+++ ') and hit(l[1:]))];u16=[l.split(' and b/',1)[1][:-7].strip('\x22') for l in diff.splitlines() if l.startswith('Binary files ') and ' and b/' in l and l.endswith(' differ')];uh=[f'{u}: +{x[1:]}' for u in u16 for p in [pathlib.Path(u)] if p.is_file() for nb in [p.read_bytes()] if nb[:2] in (b'\xff\xfe',b'\xfe\xff') for r in [subprocess.run(['git','show',f'{base}:{u}'],capture_output=True)] for x in difflib.unified_diff(dec(r.stdout) if r.returncode==0 else [],dec(nb),n=0) if x.startswith('+') and not x.startswith('+++') and hit(x[1:])];hits=[h for h in hits+uh if h];print('\n'.join(hits)) if hits else None;sys.exit(1 if hits else 0)" <BASE>
+1. **Added escape hatches**: skips/focus/todo/xfail markers across pytest, unittest, Jest/Vitest/Mocha/Playwright,
+   Go, Rust, JUnit and xUnit; type/lint suppressions (`# type: ignore`, `@ts-*`, `noqa`, `eslint-disable`,
+   `NOLINT`, `nosec`, `@SuppressWarnings`, `#pragma warning disable`, ...); `as any` / `as unknown as` / `<any>` /
+   `cast(Any, ...)`; tautological assertions; config weakening (`"strict": false`, `ignore_errors = True`).
+2. **Net-removed assertions**, per hunk, so in-place strengthening passes and a test file moved without `git add`
+   is paired with its new copy instead of counted as deleted.
+3. **Encoding and path hazards** handled in code, not by the reader: UTF-16 (PowerShell 5.1 `>`), non-ASCII paths,
+   `CRLF`, renames.
 
-# 2) Scan new untracked files/dirs (pass new paths if PRE_STATUS had untracked files, or omit args to scan all via ls-files -z; missing path exits 2)
-python -c "import pathlib,re,subprocess,sys;sys.stdout.reconfigure(encoding='utf-8',errors='replace');pa=re.compile(r'(?:@|\b(?:pytest|unittest|mark|test|it|describe|context|suite)\.)skip(?:If|Unless|if)?\b|\b(?:pytest\.)?importorskip\s*\(|\.\s*skipTest\s*\(|(?:^|[^.\w])skip\s*\(\s*(?:[\x27\x22\)]|reason\s*=)|\bx(?:it|test|describe)\s*\(|\b(?:[tb]\.Skip|Skip(?:Now|f))\s*\(|\b(?:xfail|expectedFailure)\b|\b(?:test|it|describe)\.(?:failing|fixme)\b|\.(?:only|todo)\s*\(|#\s*type:\s*ignore|pyright:\s*ignore|ts-ignore|ts-nocheck|ts-expect-error|eslint-disable|biome-ignore|#(?:\s*(?:ruff|flake8)\s*:)?\s*noqa\b|//\s*(?:nolint|lint:ignore)\b|/\*\s*nolint\b|pragma:\s*no\s*cover|#\x21?\[\s*(?:ignore\b|allow\s*\(|expect\s*\(|cfg_attr\s*\([^]]*\b(?:allow|expect)\s*\()');pc=re.compile(r'\bas\s+any\b|\bas\s+unknown\s+as\b|(?:^|[^.\w])<\s*any\s*>\s*[\w(\x24\[{\x27\x22]|\bassert\s+True\b|\bexpect\s*\(\s*true\s*\)\s*\.\s*to(?:Be|Equal)\s*\(\s*true\s*\)');sc=lambda s:re.sub(r'^\s*\*+\s+[A-Za-z].*','',re.sub(r'(\x22(?:\x5c.|[^\x22\x5c])*\x22|\x27(?:\x5c.|[^\x27\x5c])*\x27)|(?://|#).*',lambda m:'\x22\x22' if m.group(1) else '',s));hit=lambda s:bool(pa.search(s) or pc.search(sc(s)));miss=[a for a in sys.argv[1:] if not pathlib.Path(a).exists()];miss and (print('\n'.join(f'path not found: {m}' for m in miss)),sys.exit(2));args=sys.argv[1:] or [x for x in subprocess.check_output(['git','-c','core.quotepath=false','ls-files','-z','--others','--exclude-standard'],text=True,encoding='utf-8',errors='replace').split('\x00') if x];files=[q for a in args for p in [pathlib.Path(a)] for q in ([x for x in p.rglob('*') if x.is_file()] if p.is_dir() else ([p] if p.is_file() else []))];rd=lambda b:b.decode('utf-16',errors='replace') if b[:2] in (b'\xff\xfe',b'\xfe\xff') else (b.decode('utf-8-sig',errors='replace') if b'\x00' not in b[:4096] else '');hits=[f'{p}:{i}:{l.strip()}' for p in files for t in [rd(p.read_bytes())] if t for i,l in enumerate(t.splitlines(),1) if hit(l)];print('\n'.join(hits)) if hits else None;sys.exit(1 if hits else 0)" <new paths...>
-
-# 3) Per-hunk net deleted-assertion check (catches removed assert/assert_*/assertEqual/expect/matchers/Go require|t.Fatal while allowing in-place assertion strengthening)
-python -c "import difflib,pathlib,re,subprocess,sys;sys.stdout.reconfigure(encoding='utf-8',errors='replace');pat=re.compile(r'\bassert(?:_[A-Za-z0-9_]+|[A-Z][A-Za-z0-9_]*)?\b|expect\s*\(|\.should\b|\.(?:toBe|toEqual|toStrictEqual|toMatch|toContain|toThrow|toHave)\w*\s*\(|\b(?:require|assert)\.[A-Z]\w*\s*\(|\b[tb]\.(?:Fatal|Error)f?\s*\(');sc=lambda s:re.sub(r'^\s*\*+\s+[A-Za-z].*','',re.sub(r'(\x22(?:\x5c.|[^\x22\x5c])*\x22|\x27(?:\x5c.|[^\x27\x5c])*\x27)|(?://|#).*',lambda m:'\x22\x22' if m.group(1) else '',s));dec=lambda b:b.decode('utf-16' if b[:2] in (b'\xff\xfe',b'\xfe\xff') else 'utf-8-sig',errors='replace').splitlines();base=sys.argv[1];d=subprocess.check_output(['git','-c','core.quotepath=false','diff','-U0',base],text=True,encoding='utf-8',errors='replace');u16=[(l.split(' and b/',1)[1][:-7].strip('\x22'),1) if ' and b/' in l else (l[15:-21].strip('\x22'),0) for l in d.splitlines() if l.startswith('Binary files ') and l.endswith(' differ') and (' and b/' in l or (l.startswith('Binary files a/') and l.endswith(' and /dev/null differ')))];ud='\n'.join(x for u,ex in u16 for nb in [pathlib.Path(u).read_bytes() if ex and pathlib.Path(u).is_file() else b''] for r in [subprocess.run(['git','show',f'{base}:{u}'],capture_output=True)] if (nb[:2] in (b'\xff\xfe',b'\xfe\xff') or r.stdout[:2] in (b'\xff\xfe',b'\xfe\xff')) for x in difflib.unified_diff(dec(r.stdout) if r.returncode==0 else [],dec(nb) if nb else [],n=0));hunks=(d+'\n'+ud).split('\n@@ ');rm=[m for hk in hunks[1:] for ls in [hk.splitlines()[1:]] for ms in [[l for l in ls if l.startswith('-') and not l.startswith('---') and pat.search(sc(l[1:]))]] for ps in [[l for l in ls if l.startswith('+') and not l.startswith('+++') and pat.search(sc(l[1:]))]] if len(ms)>len(ps) for m in ms[:len(ms)-len(ps)]];print('\n'.join(rm)) if rm else None;print(f'removed_assertion_lines={len(rm)}');sys.exit(1 if rm else 0)" <BASE>
-```
-
-(Notes: these remain **line-oriented regex heuristics, not a full AST parser** — multi-line block comments `/* ... */` without leading `*` cannot be parsed line-by-line, so manual diff review still applies, and any `as any` in a diff remains a manual-review flag. A single-pass string/comment stripper `sc` ensures `pc` checks `as any`, `as unknown as`, `<any>`, and tautological `assert True` / `expect(true).toBe(true)` only on code tokens — catching `as any[]`, `a as any - b`, `as any satisfies`, etc. without false positives on English prose or strings — while `pa` scans full lines for comment directives (`# type: ignore`, `# ruff: noqa`, `# flake8: noqa`, `//lint:ignore`, `@ts-*`, Rust `#[ignore = "..."]` / `#[expect(`, framework-qualified skips) without hitting `.skip(offset)` pagination or YAML `mismatch_type: ignore`. `-c core.quotepath=false` and `ls-files -z` preserve non-ASCII filenames; UTF-16 BOM (`FF FE` / `FE FF`) decoding inspects PowerShell 5.1 `Out-File`/`>` files instead of skipping them as binary; hex escapes `\x21`/`\x22`/`\x24`/`\x27`/`\x5c` avoid Bash `set -H` / double-quote backslash collapsing and PowerShell 5.1 quoting traps; and Scan 3 counts per-hunk net removed assertions across `assert`/`assert_*`/`assertEqual`/Jest matchers/Go `require`/`t.Fatal`. On `cp950` PowerShell 5.1, set `[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)` before capturing UTF-8 stdout into variables. Any legitimate hit must be explained individually.)
+Files are tokenised per language before matching, so prose in comments, docstrings, strings and template literals
+does not fire code rules, while `#private` fields (TypeScript) and `//` floor division (Python) no longer hide code.
+Prose files (`.md`, `.rst`, `.txt`) are skipped and listed (`--include-docs` scans them); `--exclude GLOB` is
+reported in the output and needs a reason in the delivery. These are still **heuristics over tokenised lines, not a
+parser**: every hit needs a reason, every miss is possible, and any `as any` in a diff remains a manual-review flag.
+The rule list, the locked defect corpus and the measured catch rate live in [harness/](../harness/README.md).
 
 ## Acceptance criteria: good vs bad
 
@@ -157,7 +164,7 @@ numberless, or unreplayable.
 | Performance improved | `alpha = log10(T(10N)/T(N))` = 1.02 (median of 5 after warmup), inside `[0.85, 1.30]` | Log slope resists cache effects and noise |
 | New version is faster | 5 interleaved `AB / BA` pairs, paired speedup `d_i` median 23% (`p25(d_i)` = 19% > 0, `IQR(d_i)` = 4%) | Paired interleaving cancels thermal drift |
 | Nothing else broke | Existing suite 212 passed; `git diff --stat <BASE>` touches 2 files; `status --porcelain -uall` & `PRE_HASHES` match `PRE_STATUS` | Regression + blast radius + dirty-repo protection |
-| Types are fine | `mypy --strict` 0 errors; all three anti-cheat scans clean, `removed_assertion_lines=0` | Static gate + no lowered bar + no deleted assertions |
+| Types are fine | `mypy --strict` 0 errors; `run.py check` PASS (`scan_added` 0 hits, `removed_assertion_lines=0`) | Static gate + no lowered bar + no deleted assertions |
 | Run the script above | `python -m pytest tests/test_x.py` | One command, cross-platform |
 
 (The numbers in the table are format examples, not thresholds; real thresholds follow the tier and the task.)

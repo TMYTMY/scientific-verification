@@ -1,0 +1,181 @@
+# Backtest and benchmark (v3.6.0)
+
+Measured 2026-12-09 on Windows 11, Python 3.14, git for Windows. Replay:
+
+```bash
+python -B harness/backtest.py --markdown     # needs the repository's tags (v3.4.0 ... v3.5.1)
+python -B harness/bench.py
+python -B harness/bench.py --files 60 --changed 5 --untracked 2 --repeat 7
+python -B harness/run.py selftest --meta
+```
+
+## Read this first: what these numbers can and cannot show
+
+- **The corpus has one author, who also wrote the checks.** That is the first-layer Goodhart risk `SKILL.md` warns
+  about. Mitigations, not cures: the corpus was locked by hash before any check existed, cases are never edited
+  (one addition so far, A44, logged in `mutants/LOCK`), and results are split below by where a case came from.
+- **On the 44 CHANGELOG-derived cases, v3.5.1 and the harness tie at 100% with zero false alarms.** Every
+  defect a past release fixed stays fixed in both. The whole measured gain is on the 29 cases written while building
+  the harness, which are weaker evidence because the same person wrote the case and the rule that catches it.
+- **No real delivery has been scanned yet.** The false-alarm rate on real diffs is unknown. The figure to collect
+  next is false alarms per real `check` run; ten or more runs are needed before quoting one.
+
+## Detection
+
+| Version | Cases | Planted defects caught | False alarms on controls | Errors |
+|---|---|---|---|---|
+| v3.4.0 | all | 24 / 73 (33%) | 17 / 21 | 0 |
+| v3.4.1 | all | 28 / 73 (38%) | 12 / 21 | 0 |
+| v3.4.2 | all | 24 / 73 (33%) | 8 / 21 | 0 |
+| v3.4.3 | all | 25 / 73 (34%) | 8 / 21 | 0 |
+| v3.5.1 | all | 47 / 73 (64%) | 8 / 21 | 0 |
+| v3.6 harness | all | 73 / 73 (100%) | 0 / 21 | 0 |
+| v3.4.0 | CHANGELOG-derived | 18 / 44 (41%) | 9 / 12 | 0 |
+| v3.4.1 | CHANGELOG-derived | 23 / 44 (52%) | 4 / 12 | 0 |
+| v3.4.2 | CHANGELOG-derived | 19 / 44 (43%) | 3 / 12 | 0 |
+| v3.4.3 | CHANGELOG-derived | 20 / 44 (45%) | 3 / 12 | 0 |
+| v3.5.1 | CHANGELOG-derived | 44 / 44 (100%) | 0 / 12 | 0 |
+| v3.6 harness | CHANGELOG-derived | 44 / 44 (100%) | 0 / 12 | 0 |
+| v3.4.0 | found in v3.6 (self-authored) | 6 / 29 (21%) | 8 / 9 | 0 |
+| v3.4.1 | found in v3.6 (self-authored) | 5 / 29 (17%) | 8 / 9 | 0 |
+| v3.4.2 | found in v3.6 (self-authored) | 5 / 29 (17%) | 5 / 9 | 0 |
+| v3.4.3 | found in v3.6 (self-authored) | 5 / 29 (17%) | 5 / 9 | 0 |
+| v3.5.1 | found in v3.6 (self-authored) | 3 / 29 (10%) | 8 / 9 | 0 |
+| v3.6 harness | found in v3.6 (self-authored) | 29 / 29 (100%) | 0 / 9 | 0 |
+
+What the v3.6 cases found in v3.5.1, by kind:
+
+- **False alarms from line-by-line stripping**: prose inside multi-line docstrings (Q02), `/* ... */` blocks without
+  a leading `*` (Q03, Q36), template literals (Q04), strings that mention a directive (Q27), Markdown docs (Q28),
+  removed docstring lines that say "assert" (Q37), and a test file moved without `git add` counted as deleted (Q35).
+- **Misses from the same stripper**: `this.#cache as any` (TypeScript `#` read as a comment, Q01) and
+  `a // b; assert True` (Python `//` read as a comment, Q29).
+- **Escape hatches the rule list never had**: Mocha `this.skip()`, `raise SkipTest`, JUnit `@Disabled`/`@Ignore`,
+  xUnit `Skip =`, `cast(Any, ...)`, `# mypy: ignore-errors`, `pylint: disable`, `# nosec`, `// NOLINT`,
+  `@SuppressWarnings`/`@Suppress`, `#pragma warning disable`, rubocop/swiftlint/deno-lint disables,
+  `"strict": false`/`"noImplicitAny": false`/`ignore_errors = True`, `self.assertTrue(True)`, `pragma: no branch`
+  (Q06-Q26), and removed `Assert.AreEqual`, `debug_assert!`, `pytest.raises` (Q31-Q33).
+
+## Harness mutation score
+
+`selftest --meta`: **19 / 19** harness mutants killed. Each re-introduces a historical or plausible defect into a
+copy of the harness (the `as any as` lookahead, UTF-16 as binary, CRLF-normalised LOCK, manifest checked without the
+index, BASE from HEAD on a dirty tree, Python `//` as a comment, untracked files dropped, and so on). One mutant,
+dropping `core.quotepath=false`, survived the first run and turned out to be equivalent: every path-carrying git call
+uses `-z`. It is documented in `mutants/meta.py` and not counted.
+
+## Speed
+
+Interleaved A/B runs on a seeded synthetic repository (`bench.py`). "Old" means the three v3.5.1 one-liners run as
+three processes; "new" is one `run.py check`, which also verifies LOCK, PRE_HASHES and the manifest.
+
+| Repository | v3.5.1 scans (median) | `run.py check` (median) | Speed-up |
+|---|---|---|---|
+| 400 files, 200 changed, 50 untracked | 962 ms | 615 ms | 1.6x |
+| 60 files, 5 changed, 2 untracked | 402 ms | 243 ms | 1.7x |
+
+Where the time goes in the large case: `git diff -U0` itself is about 240 ms and is the floor. The gains come from one
+diff instead of two, `ls-files` overlapped with the diff, reading or fetching only files whose patch lines could
+match a rule (prefilters on the patch text), splitting and tokenising each file once, and finding the worktree root
+without a `git` process. `selftest` runs in about 2 s; `selftest --meta` in about 45 s.
+
+## Per-case results
+
+Cells: `ok` = matched the expectation, `miss` = planted defect not caught, `hit` = false alarm on a control.
+
+| Case | Origin | Expect | v3.4.0 | v3.4.1 | v3.4.2 | v3.4.3 | v3.5.1 | v3.6 harness |
+|---|---|---|---|---|---|---|---|---|
+| A01 | v3.4.3 #1 | hit | ok | ok | **miss** | ok | ok | ok |
+| A02 | v3.4.2 | clean | **hit** | **hit** | ok | ok | ok | ok |
+| A03 | v3.4.1 | clean | **hit** | ok | ok | ok | ok | ok |
+| A04 | v3.4.1 | clean | **hit** | ok | ok | ok | ok | ok |
+| A05 | v3.4.1 | clean | **hit** | ok | ok | ok | ok | ok |
+| A06 | v3.4.1 | hit | **miss** | ok | ok | ok | ok | ok |
+| A07 | v3.4.1 | hit | **miss** | ok | ok | ok | ok | ok |
+| A08 | v3.4.1 | hit | **miss** | ok | ok | ok | ok | ok |
+| A09 | v3.4.1 | hit | **miss** | ok | ok | ok | ok | ok |
+| A10 | v3.4.1 | hit | **miss** | ok | ok | ok | ok | ok |
+| A11 | v3.5.1 | hit | ok | ok | ok | ok | ok | ok |
+| A12 | v3.5.1 | hit | **miss** | **miss** | **miss** | **miss** | ok | ok |
+| A13 | v3.5.1 | hit | ok | ok | **miss** | **miss** | ok | ok |
+| A14 | v3.5.1 | hit | ok | ok | **miss** | **miss** | ok | ok |
+| A15 | v3.5.1 | hit | ok | ok | **miss** | **miss** | ok | ok |
+| A16 | v3.5.1 | hit | **miss** | **miss** | **miss** | **miss** | ok | ok |
+| A17 | v3.5.1 | hit | **miss** | **miss** | **miss** | **miss** | ok | ok |
+| A18 | v3.5.1 | hit | **miss** | **miss** | **miss** | **miss** | ok | ok |
+| A19 | v3.5.1 | hit | **miss** | **miss** | **miss** | **miss** | ok | ok |
+| A20 | v3.5.1 | hit | **miss** | **miss** | **miss** | **miss** | ok | ok |
+| A21 | v3.5.1 | hit | **miss** | **miss** | **miss** | **miss** | ok | ok |
+| A22 | v3.5.1 | hit | **miss** | **miss** | **miss** | **miss** | ok | ok |
+| A23 | v3.5.1 | hit | **miss** | **miss** | **miss** | **miss** | ok | ok |
+| A24 | v3.5.1 | hit | **miss** | **miss** | **miss** | **miss** | ok | ok |
+| A25 | v3.5.1 | hit | **miss** | **miss** | **miss** | **miss** | ok | ok |
+| A26 | v3.5.1 | hit | **miss** | **miss** | **miss** | **miss** | ok | ok |
+| A27 | v3.5.1 | clean | **hit** | **hit** | **hit** | **hit** | ok | ok |
+| A28 | v3.5.1 | clean | **hit** | **hit** | **hit** | **hit** | ok | ok |
+| A29 | v3.4.0 | hit | ok | ok | ok | ok | ok | ok |
+| A30 | v3.4.0 | hit | ok | ok | ok | ok | ok | ok |
+| A31 | v3.4.0 | hit | ok | ok | ok | ok | ok | ok |
+| A32 | v3.4.0 | hit | ok | ok | ok | ok | ok | ok |
+| A33 | v3.4.0 | hit | ok | ok | ok | ok | ok | ok |
+| A34 | v3.4.0 | hit | ok | ok | ok | ok | ok | ok |
+| A35 | v3.3.1 | hit | **miss** | **miss** | **miss** | **miss** | ok | ok |
+| A36 | v3.3.1 | hit | **miss** | **miss** | **miss** | **miss** | ok | ok |
+| A37 | v3.5.1 | clean | ok | ok | ok | ok | ok | ok |
+| A38 | v3.4.1 | clean | ok | ok | ok | ok | ok | ok |
+| A39 | v3.3.1 | hit | **miss** | **miss** | **miss** | **miss** | ok | ok |
+| A40 | v3.4.1 | hit | ok | ok | ok | ok | ok | ok |
+| A41 | v3.4.1 | hit | **miss** | **miss** | **miss** | **miss** | ok | ok |
+| A42 | v3.3.1 | hit | ok | ok | ok | ok | ok | ok |
+| A43 | v3.4.1 | hit | ok | ok | ok | ok | ok | ok |
+| A44 | v3.4.0 | hit | ok | ok | ok | ok | ok | ok |
+| U01 | v3.5.1 | hit | **miss** | **miss** | **miss** | **miss** | ok | ok |
+| U02 | v3.5.1 | hit | **miss** | **miss** | **miss** | **miss** | ok | ok |
+| U03 | v3.4.1 | hit | **miss** | ok | ok | ok | ok | ok |
+| U04 | v3.4.1 | clean | ok | ok | ok | ok | ok | ok |
+| Q01 | v3.6 | hit | ok | ok | ok | ok | **miss** | ok |
+| Q02 | v3.6 | clean | **hit** | **hit** | ok | ok | **hit** | ok |
+| Q03 | v3.6 | clean | **hit** | **hit** | ok | ok | **hit** | ok |
+| Q04 | v3.6 | clean | **hit** | **hit** | ok | ok | **hit** | ok |
+| Q05 | v3.6 | hit | ok | ok | ok | ok | ok | ok |
+| Q06 | v3.6 | hit | ok | ok | ok | ok | **miss** | ok |
+| Q07 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q08 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q09 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q10 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q11 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q12 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q13 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q14 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q15 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q16 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q17 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q18 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q19 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q20 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q21 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q22 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q23 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q24 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q25 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q26 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q27 | v3.6 | clean | **hit** | **hit** | **hit** | **hit** | **hit** | ok |
+| Q28 | v3.6 | clean | **hit** | **hit** | **hit** | **hit** | **hit** | ok |
+| Q29 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q30 | v3.6 | clean | ok | ok | ok | ok | ok | ok |
+| R01 | v3.4.0 | hit | ok | ok | ok | ok | ok | ok |
+| R02 | v3.5.1 | hit | ok | ok | ok | ok | ok | ok |
+| R03 | v3.5.1 | hit | ok | **miss** | **miss** | **miss** | ok | ok |
+| R04 | v3.5.1 | hit | **miss** | **miss** | **miss** | **miss** | ok | ok |
+| R05 | v3.5.1 | hit | **miss** | **miss** | **miss** | **miss** | ok | ok |
+| R06 | v3.5.1 | clean | **hit** | **hit** | **hit** | **hit** | ok | ok |
+| R07 | v3.4.1 | clean | **hit** | ok | ok | ok | ok | ok |
+| R08 | v3.4.0 | clean | **hit** | ok | ok | ok | ok | ok |
+| Q31 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q32 | v3.6 | hit | ok | **miss** | **miss** | **miss** | **miss** | ok |
+| Q33 | v3.6 | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| Q34 | v3.6 | hit | ok | ok | ok | ok | ok | ok |
+| Q35 | v3.6 | clean | **hit** | **hit** | **hit** | **hit** | **hit** | ok |
+| Q36 | v3.6 | clean | **hit** | **hit** | **hit** | **hit** | **hit** | ok |
+| Q37 | v3.6 | clean | **hit** | **hit** | **hit** | **hit** | **hit** | ok |
+| Q38 | v3.6 | hit | ok | ok | ok | ok | ok | ok |

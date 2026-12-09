@@ -3,9 +3,9 @@
 Applies to: reports, sheets, dashboards, SQL results, reconciliation, metric audits, and the data-accuracy half of mixed
 tasks (DAG/ETL/pipeline/export scripts).
 Shared rules (three claim types, two-axis tiering, four gates, Task Card, bounded self-healing, HITL) live in
-[SKILL.md](../SKILL.md); this file covers data specifics only. The full commands for `PRE` revert verification, the
-`LOCK` fingerprint and the `.git/info/exclude` setup stay in [SKILL.md](../SKILL.md) Gate 0A / Gate 0B / Gate 3 and
-are not repeated here.
+[SKILL.md](../SKILL.md); this file covers data specifics only. Snapshot, `LOCK`, scratch exclude and the anti-cheat
+scans are `harness/run.py` commands (see [SKILL.md](../SKILL.md) "The harness"); the `PRE` revert sequence stays in
+[SKILL.md](../SKILL.md) Gate 0B. None of it is repeated here.
 **Mixed-task reminder**: DAG/ETL/export program changes must also follow [references/coding.md](./coding.md) (static
 types/lint, code anti-cheat, `git diff/status` blast radius).
 
@@ -16,7 +16,7 @@ Data analysis may have no unit test; "falsification" means proving your **audit 
 - **Gate 0A (pre-run controls & `LOCK`)**:
   - **Positive control**: inject at least one row of known-bad data into `--input-snapshot` (excluded category, duplicate PK, `NULL`, out-of-range date); the audit must `exit 1` or pinpoint that row.
   - **Negative control**: run against a known-good historical baseline day; the audit must `exit 0` with zero false alarms.
-  - **Non-invasive lock (three separate artifacts)**: record `PRE_STATUS` (plus `PRE_HASHES` for untracked files) & `BASE`, then hash into `LOCK`: (1) the audit script / acceptance SQL, (2) the frozen **input fixture** (`--input-snapshot`, upstream rows fed into the query/DAG), and (3) the pre-change **historical baseline** (`--baseline`, frozen pre-change output for partitions before the effective date, `diff = 0`). Even ad-hoc analyses save files under excluded `.agents/scratch/` rather than chat-only SQL; Tier 1 promotes them to repo assets or the report appendix — commands in [SKILL.md](../SKILL.md) Gates 0A & 3.
+  - **Non-invasive lock (three separate artifacts)**: `run.py snapshot` first, then `run.py lock` over: (1) the audit script / acceptance SQL, (2) the frozen **input fixture** (`--input-snapshot`, upstream rows fed into the query/DAG), and (3) the pre-change **historical baseline** (`--baseline`, frozen pre-change output for partitions before the effective date, `diff = 0`). Even ad-hoc analyses save files under excluded `.agents/scratch/` rather than chat-only SQL; Tier 1 promotes them to repo assets or the report appendix.
 - **Gate 0B (post-green SQL/DAG Mutation Check — mandatory on Tier 1; on Tier 2 `>= 1` spot, or `>= 1` per new/refactored rule)**: once the pipeline/query passes all gates, record `PRE` of the query/DAG under test (`git hash-object --no-filters` or SHA-256), temporarily drop one `WHERE` exclusion or corrupt a timezone offset, and **execute the query/DAG live against `--input-snapshot`** (never read a pre-materialised post-change CSV that bypasses the mutated SQL) to confirm immediate failure; revert by edit (never `git checkout`) and verify `hash == PRE` + unchanged `LOCK` (see [SKILL.md](../SKILL.md) Gate 0B).
 
 ## Gate 1: independent recomputation and pre-set tolerance
@@ -166,7 +166,7 @@ Acceptance:
 3. [Gate 2 invariant] every partition before <effective date> diffs 0 against baseline; <transition date> total = retained + excluded over <window>
 4. [Gate 0B mutation] post-green drop exclusion → exits 1 (hash == PRE after edit-revert)
 5. [Domain checks]
-   - [Coding] lint/types 0 errors; existing DAG tests pass; git diff --stat <BASE> + status --porcelain -uall vs PRE_STATUS cover only task files; all 3 anti-cheat scans clean
+   - [Coding] lint/types 0 errors; existing DAG tests pass; `run.py check` PASS (changed files cover only task files, anti-cheat scans clean)
    - [Data] hourly timezone cutover; partition completeness; join key uniqueness; NULL counts on key columns
 Lock: BASE=<commit|stash hash|N/A> | PRE_STATUS=<dirty file count (PRE_HASHES verified)> | LOCK=<hash> <audit test / input fixture / historical baseline>
 Evidence: <real exit codes, diff row counts; tag numbers [read]/[computed]/[estimated ± error]>

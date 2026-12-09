@@ -1,0 +1,3 @@
+# The harness corpus is locked by raw-byte hash (harness/mutants/LOCK). Pin LF so a Windows checkout with
+# core.autocrlf=true cannot rewrite the bytes and make `selftest` refuse a corpus nobody edited.
+harness/** text eol=lf

@@ -17,7 +17,7 @@ migrations/
 ```
 
 - One path prefix per line, relative to the repository root. A prefix covers every file beneath it.
-- The manifest counts only when git tracks it and this task has left it alone relative to `HEAD` (both working tree and index). All three commands exit `0`:
+- The manifest counts only when git tracks it and this task has left it alone relative to `HEAD` (both working tree and index). `run.py snapshot` and `run.py check` decide this, list the changed files directly under a prefix (by old or new path), and fail `check` when the manifest changed during the task. By hand, all three commands exit `0`:
 
   ```bash
   git ls-files --error-unmatch .agents/verification-templates/tier1-scope.md
@@ -74,7 +74,7 @@ Tier 1. The lasting fix is a manifest line for what the mechanism reaches; propo
 | Tier 1 files | all four gates; Gate 0B on their core logic; sampling `N >= 200` on their properties |
 | Tier 2 files | the Tier 2 row of [SKILL.md](../SKILL.md): gates 0A, 0B spot (`>= 1`), 1, 3 + one core invariant |
 | Tier 3 files | build + lint + smoke check |
-| Whole diff, at every tier | static gate, full existing regression, three anti-cheat scans, blast radius, `LOCK` (`LOCK=N/A` only when the whole diff is Tier 3), one replay command |
+| Whole diff, at every tier | static gate, full existing regression, `run.py check` (anti-cheat scans, blast radius, `LOCK`; `LOCK=N/A` only when the whole diff is Tier 3), one replay command |
 
 ## Task Card evidence
 

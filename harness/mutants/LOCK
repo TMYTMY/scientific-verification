@@ -1,0 +1,5 @@
+# Gate 0A lock for the harness's own acceptance corpus (git blob SHA-1, identical to `git hash-object --no-filters`).
+# Recorded before any check in harness/checks/ was written. selftest refuses to score a corpus that does not match.
+# Changing a case: append a new line "<new hash> cases.py  # <date> <reason>" and keep the old lines as history.
+c44c0088a1dc239c170864fcaf44909256ac145d cases.py  # 2026-12-09 initial: 93 cases (72 hit / 21 clean)
+19d6d256febb7dbab05989c4ee6b0d3c05acf890 cases.py  # 2026-12-09 +A44 `@ts-nocheck`: review found the raw prefilter lacked it; no existing case edited

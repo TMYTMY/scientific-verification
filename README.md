@@ -49,11 +49,28 @@ Acceptance (source in brackets):
 2. [1] handler returns 422 AND a direct DB query shows 0 rows inserted for that request [independent path: DB state, not the response]
 3. [2] idempotent retry: same request twice leaves exactly 1 order (conservation, no duplicate)
 4. [0B] mutation: `if qty < 1` -> `if qty < 0` flips test_reject_zero_qty from PASS to FAIL; hash == PRE after edit-revert
-5. [domain] mypy --strict 0 errors; existing orders suite 212 passed; git diff --stat <BASE> + status --porcelain -uall vs PRE_STATUS touch orders.py + test_orders.py only; all 3 anti-cheat scans clean (removed_assertion_lines=0)
-Lock: BASE=1a2b3c4 | PRE_STATUS=0 | LOCK=9f2c41ab test_orders.py (re-verified 100%)
+5. [domain] mypy --strict 0 errors; existing orders suite 212 passed; `run.py check` PASS: changed = orders.py + test_orders.py only, scan_added 0 hits, removed_assertion_lines=0
+Lock: BASE=1a2b3c4 | PRE_STATUS=0 | LOCK=9f2c41ab0e7d test_orders.py (re-verified 100%)
 Evidence: pytest exit 0, 213 passed; mutation run exit 1; DB row counts 0 then 1 [read]
 Replay: python -m pytest tests/test_orders.py
 ```
+
+## The harness: decidable checks as exit codes
+
+Everything a machine can decide is code in [harness/](./harness/README.md), not prose an agent has to retype:
+
+```bash
+python harness/run.py snapshot                 # BASE / PRE_STATUS / PRE_HASHES before any work
+python harness/run.py lock tests/test_orders.py   # LOCK digest for the Task Card
+python harness/run.py check                    # LOCK, user files intact, anti-cheat scans, manifest -> exit 0/1/2
+python harness/run.py selftest                 # does the harness still catch its locked defect corpus?
+```
+
+On the locked 94-case corpus the harness catches 73/73 planted defects with 0/21 false alarms; the v3.5.1 one-liners it
+replaces caught 47/73 with 8/21 false alarms. All of that gain is on cases written while building the harness, so it
+is weaker evidence than the 44 cases taken from the CHANGELOG (both versions: 44/44). Details, limits and the speed
+numbers: [harness/BACKTEST.md](./harness/BACKTEST.md). Judgement (Gate 1 independence, invariant choice, the Gate 0B
+mutation itself, the dependency walk, HITL) stays in `SKILL.md`, and the harness says so in every report.
 
 ## When NOT to use (and what it costs)
 
@@ -67,9 +84,11 @@ Replay: python -m pytest tests/test_orders.py
 
 ```
 SKILL.md                Shared rules: claim types, tiering, the four gates, Task Card, self-healing, HITL boundary
+harness/                Executable checks (run.py), locked defect corpus (mutants/), selftest, backtest, bench
 references/coding.md    Pure code: features, bugfixes, refactors, performance, API/UI, CLI, scripts
 references/data.md      Pure data: reports, sheets, dashboards, SQL, reconciliation, metric audits
 references/scoped-tiering.md   Several tiers in one diff: the manifest, the dependency walk, a worked example
+references/manual-fallback.md  What to do by hand when the harness cannot run
 CHANGELOG.md            What changed per version
 ```
 
@@ -83,15 +102,16 @@ Mixed work (DAG/ETL/pipelines, export scripts, report generators) reads both ref
 git clone https://github.com/TMYTMY/scientific-verification.git ~/.hermes/skills/productivity/scientific-verification
 ```
 
-**Other agents** — use `SKILL.md` as a rules file and attach the relevant `references/` file per task type.
+**Other agents** — use `SKILL.md` as a rules file and attach the relevant `references/` file per task type. Keep the
+`harness/` directory next to it (Python 3.8+, stdlib only); without it, follow `references/manual-fallback.md`.
 
 ## Design principles
 
 - Generic rules only: no company data, no real internal cases, no internal paths
 - Machine-decidable work goes to the machine; never fake verification of non-decidable work
 - Every conclusion carries real evidence (stdout, row counts, logs, HTTP codes, hashes); no evidence means "unverified"
-- Every command in this skill has been executed for real, including the positive and negative controls of the
-  anti-cheat scanners
+- Every command in this skill has been executed for real; the anti-cheat scanners carry a locked corpus of planted
+  defects and clean controls, and `run.py selftest --meta` mutates the harness itself to prove that corpus can fail it
 
 ## License
 

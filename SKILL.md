@@ -1,7 +1,7 @@
 ---
 name: scientific-verification
 description: "Use when a coding (feature, bugfix, refactor, performance, script, API/UI) or data deliverable (report, SQL, sheet, dashboard, reconciliation, DAG/ETL) must be proven correct: falsify first and lock acceptance by hash, orthogonal redundancy, invariants, hermetic replay; ship anything machine-decidable without a human in the loop."
-version: 3.5.1
+version: 3.6.0
 author: "TMYTMY"
 license: MIT
 platforms: [linux, macos, windows]
@@ -11,12 +11,30 @@ metadata:
     category: productivity
 ---
 
-# Scientific Verification Gate v3.5.1
+# Scientific Verification Gate v3.6.0
 
 Prove that code, data and reports are correct with falsifiable experiments, mathematical invariants and machine
 determinism — instead of "eyeball review" and "should be fine".
-Four pillars: **falsify first, orthogonal redundancy, invariants, hermetic replay**. This file holds the shared rules;
-domain detail is loaded on demand per the table below.
+Four pillars: **falsify first, orthogonal redundancy, invariants, hermetic replay**. This file holds the shared rules
+and the judgement calls; every machine-decidable check is code in [harness/](./harness/README.md) and is run, not
+re-typed. Domain detail is loaded on demand per the table below.
+
+## The harness (run it; do not re-implement it)
+
+`<skill>` is the directory holding this file. Run from the project directory; Python 3.8+, stdlib only.
+
+| When | Command | Records / checks |
+|---|---|---|
+| Before touching anything | `python <skill>/harness/run.py snapshot` | `BASE`, `PRE_STATUS`, `PRE_HASHES`, scratch exclude, manifest state |
+| After Gate 0A pre-lock proof | `python <skill>/harness/run.py lock <acceptance files...>` | `LOCK` digest for the Task Card |
+| Before delivery, and after every self-healing round | `python <skill>/harness/run.py check` | `LOCK`, user files intact, blast radius, anti-cheat scans, manifest |
+
+Exit `0` = pass, `1` = a check failed, `2` = usage/environment error. Every hit names its rule and must be fixed or
+explained one by one; `--json` gives the machine-readable report. **Not covered** (each report says so): Gate 1 path
+independence, Gate 2 invariant choice, the Gate 0B mutation itself, the dependency walk and doubt escalation, metric
+definitions, HITL decisions. Measured catch rate and limits: [BACKTEST.md](./harness/BACKTEST.md). Without the
+harness, follow [references/manual-fallback.md](./references/manual-fallback.md) and write "anti-cheat scans not
+run" in the report.
 
 ## Load routing (read this first)
 
@@ -72,7 +90,7 @@ Two independent axes. Do not conflate them.
 **Default: one task, one tier.** Every changed file carries the highest tier any file in the task reaches: one
 money-path file makes the report file changed beside it Tier 1 too.
 
-A project lifts that default with a human-approved, git-tracked manifest, `.agents/verification-templates/tier1-scope.md` (one path prefix per line, `Approved-by` not `TODO`). A manifest that is missing, untracked, still `TODO`, or modified (staged or unstaged) against `HEAD` leaves the default in force — always check `HEAD` rather than `BASE` so a dirty worktree cannot self-approve or narrow scope.
+A project lifts that default with a human-approved, git-tracked manifest, `.agents/verification-templates/tier1-scope.md` (one path prefix per line, `Approved-by` not `TODO`). A manifest that is missing, untracked, still `TODO`, or modified (staged or unstaged) against `HEAD` leaves the default in force — always check `HEAD` rather than `BASE` so a dirty worktree cannot self-approve or narrow scope. `run.py snapshot`/`check` decide this and list the changed files that sit directly under a manifest prefix (old or new path); `check` fails if the manifest changed during the task.
 
 With an approved manifest, tier each changed file on its own and give it the highest tier that applies:
 
@@ -107,7 +125,7 @@ A test that always passes carries zero information. The verifier must first prov
 must not **smear git history, delete the user's uncommitted work, or trip pre-commit hooks**:
 
 - **Gate 0A (before implementation: write all acceptance, prove pre-lock behaviour, lock)**:
-  1. **Worktree baseline snapshot**: record `PRE_STATUS` (`git -c core.quotepath=false status --porcelain -uall`, so untracked subdirectories are expanded and non-ASCII paths stay unescaped) **and** hash every pre-existing untracked file into `PRE_HASHES` (`git hash-object --no-filters` or SHA-256), because `git stash create` never snapshots untracked files. Set `BASE`: if clean, `git rev-parse --short HEAD`; if dirty, run `git stash create` (if empty because only untracked files exist, fall back to `HEAD`). If `HEAD` is unborn (fresh `git init` with no commits) or `git stash create` exits non-zero (e.g. `git add -N` intent-to-add or unmerged index entries), set `BASE=N/A` and hash every pre-existing dirty/untracked file into `PRE_HASHES`. **Never reset, stash-push, revert, or clean anything that existed before you started** (`BASE=N/A` outside git).
+  1. **Worktree baseline snapshot**: `run.py snapshot`. It records `PRE_STATUS`, hashes every pre-existing untracked file into `PRE_HASHES` (`git stash create` never snapshots them), and sets `BASE` to `HEAD` (clean or untracked-only), a `git stash create` snapshot (dirty tracked files), or `N/A` (unborn `HEAD`, unstashable index, no git — then every dirty file is hashed). **Never reset, stash-push, revert, or clean anything that existed before you started.**
   2. **Write every acceptance file at once**: write Gate 0 (reproduction, controls), Gate 1 (oracle, cross-layer state,
      two-path queries) and Gate 2 (invariants, boundary matrix) tests or audit scripts/SQL in one pass, then verify
      pre-lock behaviour by task type:
@@ -118,10 +136,10 @@ must not **smear git history, delete the user's uncommitted work, or trip pre-co
      - **Refactor / performance**: for **in-place** refactors (unchanged import path and signature), run equivalence / oracle tests against the existing code before editing; they must **PASS** to establish a valid baseline (sensitivity is proven at 0B across `>= 1` mutation per refactored function). For **structural** refactors (moving modules, renaming symbols, changing signatures without compatibility re-exports), either freeze a golden output fixture from the old code into `LOCK` before editing, or resolve `old_path → new_path` dynamically via `importlib` inside the locked test so `LOCK` stays 100% untouched after the move.
      - **Data / audit verifier**: feeding at least one knowingly invalid sample (**positive control**) must fail; feeding
        a known-good historical sample (**negative control**) must raise zero false alarms. Lock the audit verifier, frozen **input** fixture, and pre-change **historical baseline** in `LOCK` — execute the query/DAG under test live rather than reading a static post-change output file.
-  3. **Non-invasive content fingerprint lock (no WIP commit)**: hash every acceptance file and the baseline snapshot and
-     record them as the Task Card's `LOCK`:
-     - With git: `git hash-object --no-filters <acceptance file...>`
-     - Without git: `python -c "import hashlib,sys;sys.stdout.reconfigure(encoding='utf-8',errors='replace');[print(hashlib.sha256(open(f,'rb').read()).hexdigest()[:16],f) for f in sys.argv[1:]]" <acceptance file...>`
+  3. **Non-invasive content fingerprint lock (no WIP commit)**: `run.py lock <acceptance files and frozen fixtures...>`
+     hashes raw bytes (identical to `git hash-object --no-filters`, so `LF`/`CRLF` changes are never hidden, with or
+     without git) and prints the `LOCK` digest for the Task Card. Locking more files later is recorded as
+     `old digest → new digest`.
   4. During implementation and debugging, **never** weaken an assertion, delete a case, or add a skip. If an acceptance
      file itself turns out to be wrong (or too weak at 0B), state `"old hash → new hash + reason"` in the delivery
      report, re-run 0A, and re-lock.
@@ -133,7 +151,7 @@ must not **smear git history, delete the user's uncommitted work, or trip pre-co
      the tests turn **FAIL (Red)** immediately. For Python, run all test cycles from the start with `PYTHONDONTWRITEBYTECODE=1` / `python -B` (or delete `__pycache__` before mutating and reverting), because Python's 32-bit integer-second `mtime` + byte-length `.pyc` header will silently load stale bytecode on sub-second same-length mutations (`>` → `<`, `+` → `-`).
   4. **Mandatory revert verification (never `git checkout` / `git restore`)**: undo that exact 1-line edit via editor or
      backup (**never** run `git checkout` or `git restore`, which wipes uncommitted implementation and pre-existing user
-     edits), re-hash with `--no-filters` and require `== PRE` (stop and fix otherwise), re-run to confirm green, and re-verify `LOCK` **100%**.
+     edits), re-hash with `--no-filters` and require `== PRE` (stop and fix otherwise), re-run to confirm green, and re-verify `LOCK` **100%** (`run.py check`).
 
 ### Gate 1: orthogonal redundancy
 
@@ -169,11 +187,7 @@ Domain detail: [references/coding.md](./references/coding.md) and [references/da
     - **Tier 2/3**: throwaway scripts and temp snapshots go in `.agents/scratch/`, never in repo `scripts/`.
     - **Tier 1**: promote the verifier to a tracked repo asset (e.g. `tests/verify_<task>.py`) or paste it into the
       PR description / report appendix.
-  - **Scratch one-time setup (do not edit repo `.gitignore`)**: add `**/.agents/scratch/` to `.git/info/exclude` (works from repo root and monorepo subdirectories, safely decodes pre-existing UTF-16 or UTF-8-BOM exclude files, and writes UTF-8 so `cp950` hosts never raise `UnicodeDecodeError`):
-    ```bash
-    python -c "import subprocess,pathlib;p=pathlib.Path(subprocess.check_output(['git','rev-parse','--git-path','info/exclude'],text=True,encoding='utf-8').strip());b=p.read_bytes() if p.exists() else b'';t=b.decode('utf-16' if b[:2] in (b'\xff\xfe',b'\xfe\xff') else 'utf-8-sig',errors='replace');p.parent.mkdir(parents=True,exist_ok=True);pat='**/.agents/scratch/';pat in t.splitlines() or p.write_text(t+('' if t.endswith('\n') or not t else '\n')+pat+'\n',encoding='utf-8')"
-    ```
-    Verify `git check-ignore -q .agents/scratch/x` exits 0. Do **not** exclude `.agents/verification-templates/` (approved templates belong in git). Skip outside git.
+  - **Scratch setup**: `run.py snapshot` adds `**/.agents/scratch/` to `.git/info/exclude` (never the repo's `.gitignore`) and reports whether `git check-ignore` confirms it. Do **not** exclude `.agents/verification-templates/` (approved templates belong in git).
 - **Cross-platform shell law**: ship **one** copy-pasteable replay command (`exit 0` = PASS). Never chain with `&&`/`;` (PowerShell 5.1 lacks `&&`; `;` ignores errors) or Bash-only `VAR=x cmd`. Invoke the active environment's Python binary (`python` on Windows/venv, `python3` on stock macOS/Linux without `python`), quote arguments starting with `@` (so PowerShell 5.1 never triggers splatting), and set `[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)` before piping or capturing UTF-8 stdout in PowerShell 5.1 (`cp950`). Run it for real in the active shell.
 
 ## Task Card (locked at start, pasted into every delivery)
@@ -188,8 +202,8 @@ Acceptance (each with its source [SPEC#x] [Issue#n] [user's words] [template:nam
 3. [Gate 2 invariant] <idempotence / conservation / metamorphic / state machine / diff=0 / continuity>
 4. [Gate 0B mutation] <which line was broken, test flipped PASS→FAIL, hash == PRE after edit-revert>
 5. [Domain check] <coding: regression + git diff/status vs BASE/PRE_STATUS | data: 6 traps (list both for mixed work)>
-Lock: BASE=<commit|stash hash|N/A> | PRE_STATUS=<dirty file count (PRE_HASHES verified)> | LOCK=<hash> <acceptance file> (re-verified 100%; N/A on pure Tier 3)
-Evidence: <real stdout excerpt, exit code, key metrics; tag numbers [read]/[computed]/[estimated ± error]; sampling as N=, seed=>
+Lock: BASE=<commit|stash hash|N/A> | PRE_STATUS=<dirty file count (PRE_HASHES verified)> | LOCK=<digest from run.py lock> <files> (re-verified 100%; N/A on pure Tier 3)
+Evidence: <`run.py check` verdict line + every hit explained; real stdout excerpt, exit code, key metrics; tag numbers [read]/[computed]/[estimated ± error]; sampling as N=, seed=>
 Replay: <single zero-argument cross-platform command>
 ```
 
@@ -197,9 +211,9 @@ Examples & skeletons: [references/coding.md](./references/coding.md) and [refere
 
 ## Procedure (autonomous loop with bounded self-healing)
 
-1. **Worktree snapshot, route and card**: record `PRE_STATUS` (`git -c core.quotepath=false status --porcelain -uall`), `PRE_HASHES` for pre-existing untracked files, and `BASE` (`git stash create` when dirty; `HEAD` when clean or untracked-only; `N/A` on unborn `HEAD` or unstashable index entries), and confirm `**/.agents/scratch/` is excluded → load matching reference + any `*-conventions` skill → set tier (validating `tier1-scope.md` against `HEAD` when present) & start rule → write Task Card.
-2. **Pass Gate 0A and lock**: write every Gate 0/1/2 acceptance test or audit file in one pass → prove 0A pre-lock behaviour for real → record `LOCK` (`N/A` only on pure Tier 3).
-3. **Implement, pass Gates 1–3, regression, Gate 0B and scans**: implement → static gate → Gates 1–2 → existing regression → Gate 0B (`PRE` → break → confirm FAIL → edit-revert `== PRE` → re-run green) + Gate 3 replay + blast-radius/anti-cheat scans → re-verify `LOCK` and `PRE_HASHES` 100%.
+1. **Worktree snapshot, route and card**: `run.py snapshot` → load matching reference + any `*-conventions` skill → set tier (manifest state from the snapshot) & start rule → write Task Card.
+2. **Pass Gate 0A and lock**: write every Gate 0/1/2 acceptance test or audit file in one pass → prove 0A pre-lock behaviour for real → `run.py lock <files>` (`N/A` only on pure Tier 3).
+3. **Implement, pass Gates 1–3, regression, Gate 0B and scans**: implement → static gate → Gates 1–2 → existing regression → Gate 0B (`PRE` → break → confirm FAIL → edit-revert `== PRE` → re-run green) + Gate 3 replay → `run.py check` (LOCK, `PRE_HASHES`, blast radius, anti-cheat scans, manifest) exits 0 or every hit is explained.
 4. **Bounded self-healing (max 3 rounds, high-water progress-vector circuit-breaker)**:
    - On failure: analyse error → falsifiable root-cause hypothesis → edit implementation only (never `LOCK`, unless a Gate 0B mutant survives on non-dead code and triggers transparent `old LOCK → new LOCK` test strengthening) → **re-run every gate in full**.
    - Track lexicographic progress vector `V_t = (stage S_t, −failures E_t)` across `S_t` (`1 = static/compile` → `2 = gate 0/unit` → `3 = oracle/invariant` → `4 = existing regression` → `5 = Gate 0B / replay / anti-cheat & blast radius`) against high-water mark `V* = (S*, −E*) = max_{0 <= k < t} (S_k, −E_k)` and single-failure signature set `seen_sigs` at `(S*, 1)`. `Sig_t = (target check/file, error type, digest)` anchors on the immutable acceptance file at `S ∈ {2, 3}` and on the failing rule, regression test, or surviving mutant/scan at `S ∈ {1, 4, 5}`.
@@ -232,13 +246,13 @@ Everything else decidable and locally reversible: verify it yourself, execute, a
 - **Wrong goal / overclaimed sampling**: state the goal in one precise sentence; always report `N=` and `seed=`.
 - **Scalar stall counter**: scalar `E_t` misfires on `E_t ≡ 1` and cross-stage resets; use `V* = (S*, −E*)` across `S = 1..5`.
 - **Self-assigned scope**: an agent that draws its own Tier 1 boundary draws a narrow one. The boundary is the `HEAD`-verified approved manifest plus everything Tier 1 code depends on, and doubt escalates.
-- **Wounding a dirty repo or polluting replay**: never run `git checkout --`/`git clean` on `PRE_STATUS` user files, overwrite untracked `PRE_HASHES` files, leave stray temp scripts in the worktree, or leave Tier 1 verifiers only in scratch.
+- **Wounding a dirty repo or polluting replay**: never run `git checkout --`/`git clean` on user files (`check` fails on a touched `PRE_HASHES` file, but cannot undo it), leave stray temp scripts in the worktree, or leave Tier 1 verifiers only in scratch.
+- **Treating a green `check` as done**: it proves the decidable half only. Its `not_covered` list is the half you still owe.
 
 ## Verification (proof this skill is working)
 
-- Every formal delivery includes a complete Task Card with traced sources and `BASE` / `PRE_STATUS` (`PRE_HASHES`) / `LOCK` (`LOCK=N/A` only on pure Tier 3 deliveries with no acceptance test file)
-- A scoped delivery lists every changed file's tier with the search that placed it, and the manifest equals `HEAD`
-- Gate 0A (pre-lock check) and Gate 0B (post-green PASS→FAIL mutation + `hash == PRE` edit-revert) both have real evidence, and `LOCK` matches 100% before and after (or re-lock reason is stated)
-- Pre-existing `PRE_STATUS` user files match `PRE_HASHES`, zero verification junk remains, and numbers carry `[read]`/`[computed]`/`[estimated ± error]`
+- Every formal delivery includes a complete Task Card with traced sources, `BASE` / `PRE_STATUS` / `LOCK` (`LOCK=N/A` only on pure Tier 3 deliveries with no acceptance test file), and the `run.py check` verdict with every hit explained
+- A scoped delivery lists every changed file's tier with the search that placed it
+- Gate 0A (pre-lock check) and Gate 0B (post-green PASS→FAIL mutation + `hash == PRE` edit-revert) both have real evidence; numbers carry `[read]`/`[computed]`/`[estimated ± error]`
 - At least one check is an orthogonal two-path verification without common-source bias
 - Self-healing stays `<= 3` rounds via high-water `V* = (S*, −E*)`, and delivery follows conclusion → evidence → command with no trailing question
