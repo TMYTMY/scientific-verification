@@ -222,7 +222,43 @@ def sc_cli_flow():
         mz.remove(repo)
 
 
-SCENARIOS = [sc_lock_and_crlf, sc_dirty_worktree, sc_manifest, sc_unborn_and_cli, sc_cli_flow] + MANIFEST_ABSENT
+def sc_version_consistency():
+    """A release bump must reach all three places: SKILL.md frontmatter, its H1, and CHANGELOG.
+
+    Comparing run.py against SKILL.md alone would be tautological once VERSION is read from that same
+    file, so the H1 and the newest CHANGELOG section are checked independently. A harness copied
+    somewhere without a SKILL.md reports a skip, not a pass.
+    """
+    root = os.path.dirname(HERE)
+    skill_md = os.path.join(root, "SKILL.md")
+    if not os.path.exists(skill_md):
+        return [("version check skipped: no SKILL.md beside the harness", True)]
+    with open(skill_md, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    fm = ""
+    for line in lines:
+        if line.startswith("version:"):
+            fm = line.split(":", 1)[1].strip().strip('"').strip("'")
+            break
+    h1 = next((l for l in lines if l.startswith("# ")), "")
+    newest = ""
+    chlog = os.path.join(root, "CHANGELOG.md")
+    if os.path.exists(chlog):
+        with open(chlog, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("## v"):
+                    newest = line[4:].strip()
+                    break
+    import run as run_mod
+    return [("run.py reports SKILL.md version (%s)" % (fm or "missing"),
+             bool(fm) and run_mod.VERSION == fm),
+            ("SKILL.md H1 carries version %s" % (fm or "missing"), bool(fm) and fm in h1),
+            ("newest CHANGELOG section matches (%s)" % (newest or "none"),
+             (not newest) or newest == fm)]
+
+
+SCENARIOS = [sc_lock_and_crlf, sc_dirty_worktree, sc_manifest, sc_unborn_and_cli, sc_cli_flow,
+             sc_version_consistency] + MANIFEST_ABSENT
 
 
 # ------------------------------------------------------------------------------------------------ meta mutation

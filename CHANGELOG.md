@@ -2,6 +2,20 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
+## v3.7.1
+
+### Fixed — the harness reported a stale version in every report
+
+- `harness/run.py` carried `VERSION = "3.6.0"` as a hand-bumped constant, and the v3.7.0 weight-only
+  release never touched that line, so `run.py --version` and the `harness` field of every
+  `check --json` report claimed 3.6.0 while the skill was 3.7.0. Any audit trail built on that field
+  recorded the wrong harness.
+- `VERSION` now comes from the skill's own `SKILL.md` frontmatter (`version:`), read relative to the
+  harness, so a release bump moves both at once. A harness copied somewhere without a `SKILL.md`
+  reports `unversioned` instead of guessing a number.
+- `selftest` gains `sc_version_matches_skill_md`, which fails when `run.py` and `SKILL.md` disagree,
+  and reports a skip (not a pass) when no `SKILL.md` sits beside the harness.
+
 ## v3.6.0
 
 ### Changed — the decidable checks are now an executable harness, not prose

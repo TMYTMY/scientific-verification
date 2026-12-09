@@ -20,7 +20,25 @@ sys.path.insert(0, HERE)
 
 from checks import gitio, lock, manifest, scanners  # noqa: E402
 
-VERSION = "3.6.0"
+def _skill_version(default="unversioned"):
+    """Single source of truth: the skill's own SKILL.md frontmatter `version:`.
+
+    The harness ships next to SKILL.md, so reading it beats a hand-bumped constant that can drift
+    (v3.6.0's constant survived into v3.7.0 and made every report claim the wrong version). A
+    standalone copy with no SKILL.md beside it says "unversioned" rather than guessing.
+    """
+    try:
+        with open(os.path.join(os.path.dirname(HERE), "SKILL.md"), encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("version:"):
+                    v = line.split(":", 1)[1].strip().strip('"').strip("'")
+                    return v or default
+    except OSError:
+        pass
+    return default
+
+
+VERSION = _skill_version()
 NOT_COVERED = [
     "Gate 1: whether the two paths are truly independent (common-source bias)",
     "Gate 2: which invariants are the right ones",
