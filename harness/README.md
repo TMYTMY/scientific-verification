@@ -41,10 +41,10 @@ this list in `not_covered`.
   defects listed in `CHANGELOG.md`, 29 were written while building this harness. Locked by hash in
   [mutants/LOCK](./mutants/LOCK) *before* any check was written; `selftest` refuses to score a corpus that does not
   match. A new real escape becomes a new case plus a new LOCK line with a reason; old cases are never edited.
-- `selftest`: builds the corpus into a throwaway repo, runs the scans, then 23 end-to-end scenarios (LOCK with
+- `selftest`: builds the corpus into a throwaway repo, runs the scans, then 26 end-to-end scenarios (LOCK with
   `autocrlf`, dirty worktree and stash `BASE`, unborn `HEAD`, manifest HEAD-vs-BASE, staged/untracked/TODO manifests,
   CLI exit codes, the full snapshot → lock → check loop). About 2 s.
 - `selftest --meta`: applies each mutant in [mutants/meta.py](./mutants/meta.py) to a copy of the harness and requires
-  the selftest to fail. 19/19 killed; one equivalent mutant is documented there and not counted.
+  the selftest to fail. 20/20 killed; one equivalent mutant is documented there and not counted.
 - [backtest.py](./backtest.py) runs every published version of the old one-liner scans over the same corpus;
   [bench.py](./bench.py) times old vs new on a seeded synthetic repo. Results: [BACKTEST.md](./BACKTEST.md).
