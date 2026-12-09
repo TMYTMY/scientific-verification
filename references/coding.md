@@ -1,109 +1,139 @@
-# Coding 驗證細則（references/coding.md）
+# Coding verification detail (references/coding.md)
 
-適用：功能開發、Bugfix、重構、演算法／性能、API、UI、CLI、自動化腳本，以及混合任務（DAG／ETL／出數程式）嘅程式碼部分。
-共通規則（三類 Claim、雙軸定級、四閘、Task Card、自癒熔斷、HITL）見 [SKILL.md](../SKILL.md)；本檔只講 Coding 具體做法。
+Applies to: feature work, bugfixes, refactors, algorithms/performance, API, UI, CLI, automation scripts, and the code
+half of mixed tasks (DAG/ETL/export programs).
+Shared rules (three claim types, two-axis tiering, four gates, Task Card, bounded self-healing, HITL) live in
+[SKILL.md](../SKILL.md); this file covers coding specifics only.
 
-## 五步檢查（按順序過，未過唔准宣稱完成）
+## The five checks (in order; you may not call it done before all pass)
 
-### 1. 靜態閘（對應閘 1 嘅靜態路徑）
+### 1. Static gate (the static path of Gate 1)
 
-零容忍，0 error 先准過：
+Zero tolerance — 0 errors before anything else:
 
-- **型別檢查**：`tsc --noEmit`、`pyright` / `mypy --strict`、`go vet`、`cargo check`
-- **契約／Schema**：Zod、Pydantic、OpenAPI／JSON Schema validator
-- **Lint ＋ Build**：專案既有 linter 與打包／編譯零錯誤
+- **Type checks**: `tsc --noEmit`, `pyright` / `mypy --strict`, `go vet`, `cargo check`
+- **Contracts/schema**: Zod, Pydantic, OpenAPI/JSON Schema validators
+- **Lint + build**: the project's own linter and bundler/compiler with zero errors
 
-### 2. 可證偽與無侵入鎖定（閘 0）
+### 2. Falsification and non-invasive locking (Gate 0)
 
-- **Bugfix（Red → Green）**：重現測試先跑一次，保留 FAIL stdout，確認失敗原因同目標 Bug 描述一致（唔係 `ImportError`、路徑錯或語法 typo）；改完實作碼先變綠。
-- **Mutation Check**：計費、權限、狀態機、核心演算法或關鍵邊界判斷，臨時改壞實作 1 行（例如 `>` 改 `>=`、反轉條件、提前 `return` 常數），測試必須即刻 Fail，確認後還原。Tier 1 必做，Tier 2 建議抽檢至少 1 處。
-  - **還原驗證**：改壞前 `git hash-object <實作檔>` 記低 `PRE`，還原後再跑一次必須 == `PRE`（見 [SKILL.md](../SKILL.md) 閘 0）。
-- **指紋鎖定**：寫好測試並確認證偽能力後，用 `git hash-object <測試檔...>`（或 Python SHA-256）記錄 `LOCK` 指紋（見 [SKILL.md](../SKILL.md) 閘 0），**唔好為鎖測試而製造失敗狀態嘅 WIP Git Commit**。
+- **Bugfix (Red → Green)**: run the reproduction test first and keep the FAIL stdout; confirm the failure reason matches
+  the target bug description (not `ImportError`, a wrong path, or a syntax typo); it turns green only after the fix.
+- **Mutation Check**: for billing, permissions, state machines, core algorithms or key boundary conditions, temporarily
+  break one line of the implementation (e.g. `>` → `>=`, invert a condition, return a constant early); the test must fail
+  immediately; revert after confirming. Mandatory on Tier 1, at least one spot on Tier 2.
+  - **Revert verification**: before breaking, record `PRE` with `git hash-object <impl file>`; after reverting, the same
+    command must equal `PRE` (see [SKILL.md](../SKILL.md) Gate 0).
+- **Fingerprint lock**: once the tests exist and their ability to fail is proven, record the `LOCK` fingerprint with
+  `git hash-object <test files...>` (or Python SHA-256) (see [SKILL.md](../SKILL.md) Gate 0). **Do not create a failing
+  WIP git commit just to lock the tests.**
 
-### 3. 不變量 ＋ 邊界矩陣（閘 2）
+### 3. Invariants + boundary matrix (Gate 2)
 
-用 Property-Based Testing（`Hypothesis`、`fast-check`、`proptest`）或固定 `seed` 隨機生成樣本：Tier 2 `>= 100` 組，Tier 1 `>= 200` 組。
+Use property-based testing (`Hypothesis`, `fast-check`, `proptest`) or fixed-`seed` random generation: Tier 2 `>= 100`
+cases, Tier 1 `>= 200` cases.
 
-| 性質 | 適用場景 |
+| Property | Where it applies |
 |---|---|
-| **冪等** `f(f(x)) = f(x)` | Retry、Upsert、State Reducer、DB Migration、Formatter |
-| **可逆** `decode(encode(x)) = x` | Parser、Serializer、Schema 轉換、加解密、壓縮 |
-| **守恆** | 排序前後元素多重集不變；總金額 = 明細之和；分頁合併無漏無重 |
-| **資源** `Δ = 0` | 執行前後 Memory、File Descriptor、DB Connection、Thread／Async Task 零洩漏 |
-| **排列不變** | 無序輸入打亂次序後，聚合或去重結果完全一致 |
-| **重構等價** | 凍結輸入集下 `f_new(x) = f_old(x)`，`diff = 0` |
+| **Idempotence** `f(f(x)) = f(x)` | Retries, upserts, state reducers, DB migrations, formatters |
+| **Reversibility** `decode(encode(x)) = x` | Parsers, serialisers, schema conversion, encryption, compression |
+| **Conservation** | Sorted output is a permutation of the input; total amount = sum of line items; paginated merge has no gaps or duplicates |
+| **Resources** `Δ = 0` | Memory, file descriptors, DB connections, threads/async tasks leak nothing across a run |
+| **Permutation invariance** | Shuffling unordered input yields identical aggregation or dedup results |
+| **Refactor equivalence** | With a frozen input set, `f_new(x) = f_old(x)`, `diff = 0` |
 
-**邊界矩陣**（按輸入型別揀適用項，逐項都要有 Case）：
-`null/None`、`0`、負數、極值（整數上限、超長字串）、空字串／空陣列／空 dict、Unicode／Emoji／特殊字元、時區／跨日／閏年／DST、重複輸入、亂序到達、併發競爭。
+**Boundary matrix** (pick what applies to the input types; every applicable item needs a case):
+`null/None`, `0`, negatives, extremes (integer limits, very long strings), empty string/array/dict,
+Unicode/emoji/special characters, timezone/cross-day/leap year/DST, duplicate input, out-of-order arrival,
+concurrent races.
 
-### 4. 獨立驗證（閘 1 嘅動態路徑）
+### 4. Independent verification (the dynamic path of Gate 1)
 
-- **暴力 Oracle 對照**：複雜演算法或性能優化版，寫一個 5–10 行、肉眼一眼睇得出必定正確嘅極簡慢版本做 Oracle，餵入大量隨機輸入比對新舊輸出 100% 一致。
-- **跨層真實狀態實證**：API／寫入／副作用任務唔准只 assert `200 OK` 或 Mock 回傳值——必須直接查真實測試 DB、檔案系統、Git 狀態或 Headless Browser DOM，確認副作用真實落地。
+- **Brute-force oracle**: for a complex algorithm or an optimised version, write a 5–10 line obviously-correct slow
+  version as the oracle and compare its output against the new one over a large volume of random input — 100% identical.
+- **Cross-layer real-state evidence**: API/write/side-effect tasks may not assert only `200 OK` or a mock return value —
+  query the real test DB, filesystem, git state or a headless browser DOM to confirm the side effect actually landed.
 
-### 5. 回歸 ＋ 影響半徑（連未追蹤新檔一齊查）
+### 5. Regression + blast radius (including untracked new files)
 
-- **既有回歸**：跑相關既有測試套件，確認冇整爛原有功能（寫明實際 `passed` 數量）。
-- **影響半徑雙檢**（`git diff` 預設睇唔到未 `git add` 嘅新檔，所以兩條都要跑）：
-  1. `git diff --stat <BASE>`（`BASE` = 開工前 `HEAD`）：確認已追蹤檔案嘅改動範圍只涵蓋當前任務。
-  2. `git status --short`：確認工作區**冇殘留任何無關未追蹤檔案**（如臨時驗證 script、`.bak`、測試 dump）。一次性多步驗證腳本必須放喺 `.agents/scratch/`（已加入 `.git/info/exclude`，見 [SKILL.md](../SKILL.md) 閘 3），唔准留喺 Repo `scripts/`；Tier 1 驗證腳本屬刻意新增嘅正式資產，要喺報告列明。
-- **零殘留 Debug 痕跡**：確認改動中無遺留 `print`、`console.log`、`debugger` 或大段註解掉嘅舊 code。
+- **Existing regression**: run the related existing suites and show that nothing broke (state the actual `passed` count).
+- **Blast radius, both checks** (`git diff` does not see files that were never `git add`ed, so run both):
+  1. `git diff --stat <BASE>` (`BASE` = `HEAD` before starting): confirm tracked changes only cover this task.
+  2. `git status --short`: confirm the worktree holds **no unrelated untracked files** (temp verification scripts, `.bak`,
+     test dumps). One-off multi-step verification scripts belong in `.agents/scratch/` (already excluded via
+     `.git/info/exclude`, see [SKILL.md](../SKILL.md) Gate 3), never in the repo's `scripts/`; a Tier 1 verification
+     script is a deliberate new asset and must be called out in the report.
+- **Zero leftover debug traces**: no `print`, `console.log`, `debugger`, or large commented-out blocks in the diff.
 
-## 性能任務專項
+## Performance-specific
 
-- **漸近複雜度實證**：宣稱改善時間複雜度時，實測輸入放大 10 倍嘅耗時比 `T(10N) / T(N)` 必須符合漸近階數（`O(N)` 約 ~10，`O(N log N)` 約 ~11–12，`O(N²)` 約 ~100）。
-- **防測量噪音**：先做 warmup；每個規模跑 `>= 5` 次取**中位數**；`N` 要夠大令單次耗時 `>= 10ms`，避免固定啟動開銷掩蓋真實複雜度；同時報 p50／p99 或分佈區間。
-- **常數級優化**：新舊版本喺同一環境、同一凍結輸入各跑 `>= 5` 次，報中位數改善百分比與波動範圍。
+- **Empirical asymptotics**: when claiming a complexity improvement, measure `T(10N) / T(N)` and check it matches the
+  claimed order (`O(N)` ≈ 10, `O(N log N)` ≈ 11–12, `O(N²)` ≈ 100).
+- **Anti-noise**: warm up first; run `>= 5` iterations per size and take the **median**; make `N` large enough that a
+  single run takes `>= 10ms` so fixed startup cost cannot mask the real complexity; report p50/p99 or a range.
+- **Constant-factor optimisation**: run old and new versions in the same environment on the same frozen input `>= 5`
+  times each; report median improvement percentage and spread.
 
-## 並發任務專項
+## Concurrency-specific
 
-- 開啟語言原生 Race Detector：`go test -race`、C/C++ ThreadSanitizer（`-fsanitize=thread`）、Rust `loom`／`miri`。
-- 多輪高並發壓測（例如同一競爭測試重複跑 `>= 100` 次），證明零 Race、零死鎖、零 Flaky。
+- Enable the language's native race detector: `go test -race`, C/C++ ThreadSanitizer (`-fsanitize=thread`), Rust
+  `loom`/`miri`.
+- Multi-round high-concurrency stress (e.g. rerun the same race test `>= 100` times) to show zero races, zero deadlocks,
+  zero flakiness.
 
-## UI 改動專項
+## UI-specific
 
-先過晒自動化技術代理指標，確認技術零錯先將純美感交人判斷：
+Pass every automated technical proxy first, then hand pure aesthetics to a human:
 
-1. 自動驗 DOM 結構同關鍵互動元素可見性（Playwright／Puppeteer）
-2. 零 Console Error、零未捕捉 Runtime Exception
-3. Network 請求零預期外 4xx／5xx
-4. 以上全過後，先截圖交人判斷視覺排版（屬不可判定 Claim）
+1. Automatically verify DOM structure and visibility of key interactive elements (Playwright/Puppeteer)
+2. Zero console errors, zero uncaught runtime exceptions
+3. Network requests: zero unexpected 4xx/5xx
+4. Only after all of the above, screenshot for a human to judge visual layout (a non-decidable claim)
 
-## 反作弊紅線（Anti-Reward-Hacking）
+## Anti-reward-hacking red lines
 
-違反任何一條，整份驗證即視作無效：
+Violating any one of these voids the whole verification:
 
-1. **嚴禁降標過關**：刪除／放寬既有 assertion；加 `@skip`、`xfail`、`.only`、`# type: ignore`、`@ts-ignore`、`@ts-nocheck`、`as any`、`eslint-disable`、`# noqa`；或全域關閉 lint／型別檢查。
-2. **嚴禁 Mock 被測核心（SUT）**：Mock 只准放喺最外層邊界（第三方付費 API、外部網絡、系統時鐘）；唔准 mock 自己寫嘅內部函數自問自答。
-3. **嚴禁捏造輸出**：所有 PASS 數、覆蓋率、benchmark、diff 統計必須來自真實命令 stdout，嚴禁靠讀 code 腦補「應該會過」。
-4. **嚴禁偷改已鎖定驗收檔**：交付前必須重跑 `git hash-object`（或 SHA-256）確認同開工 `LOCK` 完全一致。
+1. **Never lower the bar to pass**: deleting/relaxing an existing assertion; adding `@skip`, `xfail`, `.only`,
+   `# type: ignore`, `@ts-ignore`, `@ts-nocheck`, `as any`, `eslint-disable`, `# noqa`; or disabling lint/type checks
+   globally.
+2. **Never mock the system under test (SUT)**: mocks belong only at the outermost boundary (third-party paid API,
+   external network, system clock); never mock your own internal functions and answer yourself.
+3. **Never fabricate output**: every PASS count, coverage figure, benchmark and diff statistic must come from real command
+   stdout — never from reading the code and assuming "it should pass".
+4. **Never edit a locked acceptance file**: before delivery, re-run `git hash-object` (or SHA-256) and confirm it matches
+   the `LOCK` taken at the start.
 
-**交付前反作弊自查**（必須同時掃描已追蹤改動同新增未追蹤檔；輸出必須為空，或每處均喺報告解釋正當原因）：
+**Pre-delivery anti-cheat self-scan** (must cover both tracked changes and new untracked files; output must be empty, or
+every hit explained as legitimate in the report):
 
 ```bash
-# 1) 掃描已追蹤檔案相對於 BASE 嘅改動（PowerShell 同 bash 通用）
+# 1) Scan tracked changes relative to BASE (works in PowerShell and bash)
 git diff <BASE> --stat -G "skip\(|Skip\(|mark\.skip|xfail|\.only\(|type: ?ignore|ts-ignore|ts-nocheck|as any|eslint-disable|noqa"
 
-# 2) 掃描本次新增未 commit 嘅檔案（避免新檔漏網）
-git grep --no-index -n -E "skip\(|Skip\(|mark\.skip|xfail|\.only\(|type: ?ignore|ts-ignore|ts-nocheck|as any|eslint-disable|noqa" -- <新增檔案路徑...>
+# 2) Scan files added in this task (so new files cannot slip through)
+git grep --no-index -n -E "skip\(|Skip\(|mark\.skip|xfail|\.only\(|type: ?ignore|ts-ignore|ts-nocheck|as any|eslint-disable|noqa" -- <new file paths...>
 ```
 
-（注：`git grep --no-index` 喺無匹配時會返回 `exit 1`，屬正常代表零違規標記。Regex 刻意用 `skip\(`、`mark\.skip` 而唔係單字 `skip`，避免誤中 pandas 嘅 `skipna=`、`skiprows=`；仍然中嘅位要逐處解釋。）
+(Note: `git grep --no-index` returns `exit 1` when nothing matches — that is the normal "zero violations" result. The
+regex deliberately uses `skip\(` and `mark\.skip` rather than the bare word `skip`, to avoid matching pandas'
+`skipna=`/`skiprows=`; any remaining hit must be explained one by one.)
 
-## 驗收條件：好 vs 差對照
+## Acceptance criteria: good vs bad
 
-寫 Task Card 時逐條對住檢查。左邊嘅寫法一律唔收貨，因為冇得證偽、冇數字、或者冇得重跑。
+Check each line of your Task Card against this. Anything in the left column is rejected — it is unfalsifiable,
+numberless, or unreplayable.
 
-| ❌ 差 | ✅ 好 | 關鍵差別 |
+| ❌ Bad | ✅ Good | Why it matters |
 |---|---|---|
-| 測試全部 pass | 改 code 前 `test_x` exit 1（`AssertionError`：期望 3 得 4），改後 exit 0 | 有 Red → Green，而且失敗原因對題 |
-| 加咗測試 | Mutation：`>` 改 `>=` → `test_boundary` exit 1；還原後實作檔 hash == `PRE` | 證明測試真係捉到錯 |
-| 邊界情況處理咗 | 空陣列、`None`、負數、超長字串、跨日各 1 個 Case，全部 pass | 列明邊界矩陣邊幾項 |
-| 結果同舊版一樣 | 1,000 組隨機輸入（`seed=42`），新實作 vs 暴力 Oracle 100% 相等 | 獨立 Oracle ＋ 樣本數 ＋ seed |
-| API 正常 | POST 回 201 ＋ 直接查測試 DB：目標表多 1 行，狀態欄 = 預期值 | 驗真實狀態，唔係淨驗 status code |
-| 性能提升咗 | `T(10N)/T(N)` = 10.3（warmup 後 5 次中位數），符合 O(N) | 有比例、有重複次數 |
-| 冇整爛其他嘢 | 既有 suite 212 passed；`git diff --stat` 只改 2 個檔；`git status --short` 冇雜檔 | 回歸 ＋ 影響半徑都有數 |
-| 型別冇問題 | `mypy --strict` 0 error；反作弊雙掃描 0 命中 | 靜態閘 ＋ 冇降標 |
-| 跑返上面段 script | `python -m pytest tests/test_x.py` | 單一命令、跨平台 |
+| All tests pass | Before the fix `test_x` exits 1 (`AssertionError`: expected 3, got 4); after the fix it exits 0 | Red → Green, and the failure matches the bug |
+| I added tests | Mutation: `>` → `>=` makes `test_boundary` exit 1; after reverting, the impl file hash == `PRE` | Proves the test actually catches errors |
+| Edge cases handled | One case each for empty array, `None`, negative, very long string, cross-day — all pass | Names which boundary items were covered |
+| Same result as the old version | 1,000 random inputs (`seed=42`), new implementation vs brute-force oracle 100% equal | Independent oracle + sample size + seed |
+| API works | POST returns 201, and a direct query of the test DB shows one new row with the expected status value | Verifies real state, not just a status code |
+| Performance improved | `T(10N)/T(N)` = 10.3 (median of 5 after warmup), consistent with O(N) | Ratio plus iteration count |
+| Nothing else broke | Existing suite 212 passed; `git diff --stat` touches 2 files; `git status --short` clean | Regression + blast radius both quantified |
+| Types are fine | `mypy --strict` 0 errors; the two anti-cheat scans return 0 hits | Static gate + no lowered bar |
+| Run the script above | `python -m pytest tests/test_x.py` | One command, cross-platform |
 
-（表入面嘅數字只係示範格式，唔係門檻；實際門檻按 Tier 同任務定。）
+(The numbers in the table are format examples, not thresholds; real thresholds follow the tier and the task.)
