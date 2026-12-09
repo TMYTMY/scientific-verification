@@ -2,6 +2,43 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
+## v3.4.1
+
+### Fixed — Gate 0A task-type coverage and Gate 0B dirty-repo safety
+
+- **Gate 0A now separates four pre-lock behaviours**: bugfixes (reproduction exits `!= 0`), **new code features**
+  (minimal stub/signature → clean collection and semantic Red; sensitivity proven at 0B rather than requiring impossible
+  pre-implementation negative controls), **refactors / performance** (equivalence/oracle tests must PASS on existing
+  code as baseline), and **data / audit verifiers** (positive + negative controls).
+- **Dirty-repo safeguards tightened**: `PRE_STATUS` and blast-radius checks now pass `-uall`
+  (`git status --porcelain -uall`) so untracked subdirectories cannot hide stray files, clarify that `git stash create`
+  returns empty when only untracked files exist, and explicitly forbid `git checkout` / `git restore` when reverting a
+  1-line Gate 0B mutation on uncommitted work.
+- **Template header standardised**: `.agents/verification-templates/` templates now specify an `Approved-by:` field
+  (`TODO` until approved) so automated `!= TODO` checks are deterministic.
+
+### Fixed — anti-cheat scanner false positives, missed escape hatches, and Windows `cp950` stdout
+
+- Added word boundaries (`\bas\s+any\b`, `\bxfail\b`, and Scan 3's `\.should\b`) so English comments/assertions
+  containing `"has any"`, `"was any"`, `txfail_count`, or prose `"should"` no longer trigger false alarms.
+- Added `\bas\s+unknown\s+as\b`, `pyright:\s*ignore`, `//\s*nolint`, and crate-level `#\x21?\[allow\(` (using `\x21` so
+  interactive Bash `set -H` never trips history expansion); fixed `+++ ` diff-header matching so added `++counter` lines
+  are not skipped; added `sys.stdout.reconfigure(encoding='utf-8', errors='replace')` across all three scans to prevent
+  `cp950` `UnicodeEncodeError` on Windows; and made Scan 2 expand untracked directories, skip binaries, and default to
+  `git ls-files --others --exclude-standard`.
+
+### Fixed — progress-vector loop exploit, paired benchmark statistics, and cross-file sync
+
+- **High-water stage `S*`**: self-healing now compares `S_t` against `S* = max_{k < t} S_k` (blocking `S=3 → S=1 → S=3`
+  build-break/unbreak stall-counter resets), anchors `Sig_t` on the locked test/step rather than shifting implementation
+  line numbers, and clarifies the `old LOCK → new LOCK` exception when a Gate 0B mutant survives on non-dead code.
+- **Paired `AB / BA` benchmarking & sub-linear batching**: constant-factor benchmarks now evaluate paired relative
+  speedup `d_i = (T_old,i - T_new,i) / T_old,i` (`p25(d_i) > 0` and `median(d_i) > max(IQR(d_i), 5%)`) so thermal drift
+  actually cancels out, and asymptotic rules now include `O(1)` / `O(log N)` (`alpha <= 0.25`) with fixed `K`-call batch
+  timing (`>= 10ms` per trial).
+- Synced `references/data.md` (0A/0B split + `PRE_STATUS` Task Card skeleton), `SKILL.md` (ASCII parentheses in
+  frontmatter, Tier 2 table), and `README.md` (fixed Quickstart 0B `PASS → FAIL` direction).
+
 ## v3.4.0
 
 ### Fixed — gate timing was wrong in v3.3

@@ -9,24 +9,21 @@ are not repeated here.
 **Mixed-task reminder**: DAG/ETL/export program changes must also follow [references/coding.md](./coding.md) (static
 types/lint, code anti-cheat, `git diff/status` blast radius).
 
-## Gate 0: how a data task is falsified and locked
+## Gate 0: how a data task is falsified and locked (0A pre-lock, 0B post-green)
 
-Data analysis may have no unit test; "falsification" here means proving that your **audit script / acceptance SQL
-really can catch errors**:
+Data analysis may have no unit test; "falsification" means proving your **audit script / acceptance SQL catches real errors**:
 
-- **Positive control**: inject at least one row of known-bad data into a frozen snapshot or mock table (an excluded
-  category value, a duplicate primary key, `NULL`, an out-of-range date); the audit must `exit 1` or pinpoint that row.
-- **Negative control**: use a known-good historical baseline day (already reconciled by hand or upstream); the audit must
-  `exit 0` with zero false alarms.
-- **Mutation Check** (mandatory on Tier 1): temporarily delete one `WHERE` exclusion or corrupt a timezone offset; the
-  acceptance must fail immediately; revert after confirming. Record `PRE` with `git hash-object <SQL/DAG file>` before
-  breaking and require `== PRE` after reverting (a forgotten revert ships wrong numbers to production).
-- **Non-invasive fingerprint lock**: hash the audit script, acceptance SQL and baseline snapshot together with
-  `git hash-object` (or Python SHA-256) to get the `LOCK` fingerprint (see [SKILL.md](../SKILL.md) Gate 0). Even one-off
-  analysis outside the repo must save the acceptance SQL and query parameters as real files under `.agents/scratch/` and
-  lock their hash (scratch must be in `.git/info/exclude` first, see [SKILL.md](../SKILL.md) Gate 3) — never rely on a
-  query pasted into the chat window. For Tier 1 (external reports, production writes) the acceptance SQL must be promoted
-  to a repo asset or pasted into the delivery report appendix.
+- **Gate 0A (pre-run controls & `LOCK`)**:
+  - **Positive control**: inject at least one row of known-bad data into a frozen snapshot or mock table (excluded
+    category, duplicate PK, `NULL`, out-of-range date); the audit must `exit 1` or pinpoint that row.
+  - **Negative control**: run against a known-good historical baseline day; the audit must `exit 0` with zero false alarms.
+  - **Non-invasive lock**: record `PRE_STATUS` & `BASE`, then hash the audit script, acceptance SQL and baseline snapshot
+    into `LOCK` (even ad-hoc analyses save files under excluded `.agents/scratch/` rather than chat-only SQL; Tier 1
+    promotes them to repo assets or the report appendix — commands in [SKILL.md](../SKILL.md) Gates 0A & 3).
+- **Gate 0B (post-green SQL/DAG Mutation Check — mandatory on Tier 1, `>= 1` spot on Tier 2)**: once the pipeline/query
+  passes all gates, record `PRE`, temporarily drop one `WHERE` exclusion or corrupt a timezone offset to confirm
+  immediate failure, revert by edit (never `git checkout`) and verify `hash == PRE` + unchanged `LOCK`
+  (see [SKILL.md](../SKILL.md) Gate 0B).
 
 ## Gate 1: independent recomputation and pre-set tolerance
 
@@ -73,9 +70,9 @@ tolerance set before starting):
 - **Freeze inputs and parameters**: include the snapshot file path + SHA-256/blob hash, or explicitly record the base-table
   partition version/query snapshot ID; parameters go into a config file (JSON/YAML) and the replay command takes zero
   interactive arguments.
-- **Template sedimentation**: a new metric definition approved by the user for the first time is stored in the project
-  workspace at `.agents/verification-templates/<metric-or-report>.md`; later reconciliations of the same kind use that
-  template as the external source and proceed with zero HITL.
+- **Template sedimentation**: a new metric definition approved by the user for the first time is stored in
+  `.agents/verification-templates/<metric-or-report>.md` with `Approved-by: <human/date>` (`TODO` until approved); later
+  reconciliations of the same kind reuse it with zero HITL.
 
 ## The six data traps checklist (every item on Tier 1/2; write "N/A + reason" when it does not apply)
 
@@ -172,13 +169,14 @@ it per task, and write "N/A + reason" where it does not apply.
 Goal: from <effective date>, <dimension> whose <values> are excluded from <metric>; <transition date> counts only <window> (timezone: <local tz>).
 Tier: <1|2> | Start: <proceed [source] / approved [template:name]>; dry-run before any production write
 Acceptance:
-1. [Gate 0 falsification] mock <effective date>, inject <excluded value> → audit exits 1; mutation: delete the exclusion → exit 1 (hash == PRE after revert); <known-good date> → exit 0
+1. [Gate 0A] mock <effective date>, inject <excluded value> → audit exits 1; <known-good date> → exits 0
 2. [Gate 1 orthogonal] summary total for <effective date> == sum of retained line items (tolerance 0); output table for <transition date> == exact count from the raw table for <window>
 3. [Gate 2 invariant] every partition before <effective date> diffs 0 against baseline; <transition date> total = retained + excluded over <window>
-4. [Domain checks]
-   - [Coding] lint/types 0 errors; existing DAG tests pass; git diff --stat + git status --short cover only task files; anti-cheat scan 0 hits
+4. [Gate 0B mutation] post-green drop exclusion → exits 1 (hash == PRE after edit-revert)
+5. [Domain checks]
+   - [Coding] lint/types 0 errors; existing DAG tests pass; git diff --stat <BASE> + status --porcelain -uall vs PRE_STATUS cover only task files; all 3 anti-cheat scans clean
    - [Data] hourly timezone cutover; partition completeness; join key uniqueness; NULL counts on key columns
-Lock: BASE=<commit> | LOCK=<hash> <audit test / baseline file>
+Lock: BASE=<commit|stash hash> | PRE_STATUS=<dirty file count> | LOCK=<hash> <audit test / baseline file>
 Evidence: <real exit codes, diff row counts; tag numbers [read]/[computed]/[estimated ± error]>
 Replay: python -m pytest <audit test file> --snapshot=<frozen snapshot path>
 ```

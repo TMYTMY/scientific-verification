@@ -23,18 +23,19 @@ An agent skill (Hermes / Claude Code / Codex / Cursor compatible): a delivery ga
 
 ## Verification depth (by blast radius)
 
-- **Tier 1** — money flow, auth, DB migrations, core algorithms, external financial/data reports: all four gates +
-  Mutation Check + random/oracle sampling `N >= 200`
-- **Tier 2** — normal features, bugfixes, internal APIs, routine analysis: gates 0, 1, 3 + at least one core invariant
+- **Tier 1** — money flow, auth, DB migrations, core algorithms, external financial/data reports: all four gates (0A +
+  0B Mutation Check) + random/oracle sampling `N >= 200`
+- **Tier 2** — normal features, bugfixes, internal APIs, routine analysis: gates 0A, 0B (spot-check `>= 1`), 1, 3 + at
+  least one core invariant
 - **Tier 3** — pure styling, copy config: build + lint + smoke check only
 
 ## The four gates
 
 | Gate | What it enforces |
 |---|---|
-| **0A — lock before implementation** | Write every Gate 0/1/2 test in one pass, prove it fails (Red, or positive/negative controls), fingerprint it, then implement |
-| **0B — mutation after green** | Break one line, watch a passing test go red, revert, and prove the file hash `== PRE` |
-| **1 — Orthogonal redundancy** | Two independent paths must agree; brute-force oracle; real state over mocked state; watch common-source bias |
+| **0A — lock before implementation** | Snapshot dirty worktree (`PRE_STATUS`/`BASE`), write every Gate 0/1/2 check in one pass, prove pre-lock behaviour, fingerprint `LOCK` |
+| **0B — mutation after green** | Break one line, watch a passing test go red, revert by edit, and prove the file hash `== PRE` |
+| **1 — Orthogonal redundancy** | Two independent paths must agree; brute-force oracle; shared machine-readable schema contracts; real state over mocked state; watch common-source bias |
 | **2 — Invariants** | Idempotence, reversibility, conservation, metamorphic properties, state-machine transitions, `diff = 0` on history |
 | **3 — Hermetic replay** | Frozen seed/clock/input, one zero-argument replay command, no repo pollution, no leftover temp files |
 
@@ -44,11 +45,11 @@ An agent skill (Hermes / Claude Code / Codex / Cursor compatible): a delivery ga
 Goal: POST /orders rejects qty <= 0 with 422; existing qty >= 1 behaviour unchanged. Timezone: UTC.
 Tier: 2 | Start: proceed (source: issue #412)
 Acceptance (source in brackets):
-1. [0A] test_reject_zero_qty exits 1 before the fix (AssertionError: 201 != 422) [issue #412]; illegal-qty sample fails, valid order passes
+1. [0A] test_reject_zero_qty exits 1 before the fix (AssertionError: 201 != 422) [issue #412]
 2. [1] handler returns 422 AND a direct DB query shows 0 rows inserted for that request [independent path: DB state, not the response]
 3. [2] idempotent retry: same request twice leaves exactly 1 order (conservation, no duplicate)
-4. [0B] mutation: `if qty < 1` -> `if qty < 0` flips test_reject_zero_qty back to PASS; hash == PRE after revert
-5. [domain] existing orders suite 212 passed; git diff --stat touches orders.py + test_orders.py only
+4. [0B] mutation: `if qty < 1` -> `if qty < 0` flips test_reject_zero_qty from PASS to FAIL; hash == PRE after edit-revert
+5. [domain] existing orders suite 212 passed; git diff --stat <BASE> touches orders.py + test_orders.py only
 Lock: BASE=1a2b3c4 | PRE_STATUS=0 | LOCK=9f2c41ab test_orders.py (re-verified 100%)
 Evidence: pytest exit 0, 213 passed; mutation run exit 1; DB row counts 0 then 1 [read]
 Replay: python -m pytest tests/test_orders.py

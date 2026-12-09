@@ -14,23 +14,26 @@ That avoids both "adding Gate 1/2 tests later blows up the LOCK" and "mutating a
 
 ### 1. Write all acceptance and lock (Gate 0A)
 
-Write, in one pass, the tests needed by Gate 0 (reproduction, positive/negative controls), Gate 1 (brute-force oracle,
-cross-layer real state, two-path queries) and Gate 2 (invariants, boundary matrix); then run the controls for real; then
-record the `LOCK` fingerprint (commands in [SKILL.md](../SKILL.md) Gate 0A).
+Write, in one pass, the tests needed by Gate 0 (reproduction, negative cases), Gate 1 (brute-force oracle, cross-layer
+real state, schema parity) and Gate 2 (invariants, stateful PBT, boundary matrix); prove pre-lock behaviour; then record
+`LOCK` (commands in [SKILL.md](../SKILL.md) Gate 0A):
 
 - **Bugfix (Red → Green)**: run the reproduction test first and keep the FAIL stdout; confirm the failure reason matches
   the target bug description (not `ImportError`, a wrong path, or a syntax typo); it turns green only after the fix.
-- **New feature**: both a positive control (knowingly invalid input must fail) and a negative control (known-good input
-  raises zero false alarms), each with a real run recorded.
-- **Fingerprint lock**: once the tests exist and their ability to fail is proven, record `LOCK` with
-  `git hash-object <test files...>` (or Python SHA-256). **Do not create a failing WIP git commit just to lock them.**
+- **New code feature**: define minimal target stubs/signatures so imports and types resolve, then run once to confirm
+  clean test collection and semantic Red (`AssertionError` / `NotImplementedError`); sensitivity is proven at Gate 0B
+  (for standalone verifier/audit scripts, run both positive and negative data controls up front).
+- **Refactor / performance**: run equivalence / oracle tests against the existing implementation before editing; they
+  must **PASS** to lock a valid baseline (sensitivity is proven at Gate 0B).
+- **Fingerprint lock**: record `LOCK` with `git hash-object <test files...>` (or Python SHA-256). **Do not create a
+  failing WIP git commit just to lock them.**
 
 ### 2. Implement, then the static gate
 
 Zero tolerance — 0 errors before anything else:
 
 - **Type checks**: `tsc --noEmit`, `pyright` / `mypy --strict`, `go vet`, `cargo check`
-- **Contracts/schema**: Zod, Pydantic, OpenAPI/JSON Schema validators
+- **Contracts/schema**: Zod, Pydantic, Protobuf, OpenAPI/JSON Schema validators
 - **Lint + build**: the project's own linter and bundler/compiler with zero errors
 
 ### 3. Dynamic two-path and invariant runs (Gates 1 + 2)
@@ -70,14 +73,15 @@ concurrent races.
 
 ### 4. Gate 0B Mutation Check (only after everything is green)
 
-Mandatory on Tier 1, at least one spot on Tier 2. Target billing, permissions, state machines, core algorithms or key
+Mandatory on Tier 1, `>= 1` spot on Tier 2. Target billing, permissions, state machines, core algorithms or key
 boundary conditions:
 
 1. Record `PRE` with `git hash-object <impl file>` (or SHA-256).
 2. Break one line (`>` → `>=`, invert a condition, return a constant early, delete a SQL exclusion) and confirm the test
    fails immediately.
-3. Restore the file and require the hash `== PRE`; re-run to confirm green; finally re-verify the `LOCK` fingerprint is
-   unchanged (full sequence in [SKILL.md](../SKILL.md) Gate 0B).
+3. Undo that exact 1-line edit via editor or backup (**never** `git checkout` / `git restore`, which wipes uncommitted
+   implementation and dirty user edits), require the hash `== PRE`, re-run green, and re-verify `LOCK` is unchanged
+   (full sequence in [SKILL.md](../SKILL.md) Gate 0B).
 
 ### 5. Regression + blast radius + anti-cheat self-scan
 
@@ -85,8 +89,8 @@ boundary conditions:
 - **Blast radius, both checks** (`git diff` does not see files that were never `git add`ed, so run both):
   1. `git diff --stat <BASE>` (`BASE` = the pre-work commit, or a `git stash create` snapshot when the worktree was
      dirty): confirm tracked changes only cover this task.
-  2. `git status --short`: compare against the opening `PRE_STATUS` and confirm **no unrelated untracked files were
-     added** (temp scripts, `.bak`, test dumps) and **no pre-existing user change was deleted or reverted**. One-off
+  2. `git status --porcelain -uall`: compare against `PRE_STATUS` and confirm **no unrelated untracked files were
+     added** (including inside subdirectories) and **no pre-existing user change was deleted or reverted**. One-off
      verification scripts belong in `.agents/scratch/` (setup in [SKILL.md](../SKILL.md) Gate 3); a Tier 1 verification
      script is a deliberate new asset and must be called out in the report.
 - **Zero leftover debug traces**: no `print`, `console.log`, `debugger`, or large commented-out blocks in the diff.
@@ -95,14 +99,17 @@ boundary conditions:
 
 - **Empirical asymptotics (log slope)**: when claiming a complexity improvement, measure the log slope
   `alpha = log10(T(10N) / T(N))` and check it against the claimed order:
+  - Constant / logarithmic `O(1)`, `O(log N)`: `alpha <= 0.25` (for sub-millisecond calls, time a fixed batch of `K`
+    lookups per trial so a single trial takes `>= 10ms`, keeping `K` fixed as container size scales `N -> 10N`)
   - Linear / near-linear `O(N)`, `O(N log N)`: `0.85 <= alpha <= 1.30` (tolerates CPU cache-hierarchy spill and still
     separates clearly from quadratic)
   - Quadratic `O(N²)`: `alpha ≈ 2.0`
-- **Anti-noise**: warm up first; run `>= 5` iterations per size and take the **median**; make `N` large enough that a
-  single run takes `>= 10ms`; report p50 and the IQR (p25–p75).
-- **Constant-factor optimisation (interleave to defeat thermal throttling)**: run old and new in the same environment on
-  the same frozen input **interleaved** (`old → new → old → new`, at least 5 pairs); the two versions' IQRs (p25–p75)
-  must not overlap (or the median improvement must exceed `2 × IQR`) before claiming a real speed-up.
+- **Anti-noise**: warm up first; run `>= 5` iterations per size and take the **median**; ensure single-trial wall time
+  is `>= 10ms`; report p50 and the IQR (p25–p75).
+- **Constant-factor optimisation (paired interleaving to defeat thermal throttling)**: run old and new in the same
+  environment on frozen inputs using counterbalanced **interleaved `AB / BA` pairs** (`>= 5` pairs); evaluate paired
+  relative speedup `d_i = (T_old,i - T_new,i) / T_old,i` and require `p25(d_i) > 0` with
+  `median(d_i) > max(IQR(d_i), 5%)` (or pre-set spec threshold) before claiming a real speed-up.
 
 ## Concurrency-specific
 
@@ -125,8 +132,9 @@ Pass every automated technical proxy first, then hand pure aesthetics to a human
 Violating any one of these voids the whole verification:
 
 1. **Never lower the bar to pass**: deleting/relaxing an existing assertion; adding `@skip`, `xfail`, `.only`, `.todo(`,
-   `# type: ignore`, `@ts-ignore`, `@ts-nocheck`, `@ts-expect-error`, `as any`, `eslint-disable`, `biome-ignore`,
-   `# noqa`, `pragma: no cover`, Rust `#[ignore]`/`#[allow(`; or disabling lint/type checks globally.
+   `# type: ignore`, `pyright: ignore`, `@ts-ignore`, `@ts-nocheck`, `@ts-expect-error`, `as any`, `as unknown as`,
+   `eslint-disable`, `biome-ignore`, `# noqa`, `//nolint`, `pragma: no cover`, Rust `#[ignore]`/`#[allow(`/`#![allow(`;
+   or disabling lint/type checks globally.
 2. **Never mock the system under test (SUT)**: mocks belong only at the outermost boundary (third-party paid API,
    external network, system clock); never mock your own internal functions and answer yourself.
 3. **Never fabricate output**: every PASS count, coverage figure, benchmark and diff statistic must come from real command
@@ -134,23 +142,23 @@ Violating any one of these voids the whole verification:
 4. **Never edit or delete a locked acceptance file**: before delivery, re-run `git hash-object` (or SHA-256) and confirm
    it matches the `LOCK` taken at the start.
 
-**Pre-delivery anti-cheat self-scan** (run all three; output must be empty / exit 0, or every hit explained in the
-report):
+**Pre-delivery anti-cheat self-scan** (run all three; `exit 0` means clean, or every hit must be explained in the report):
 
 ```bash
-# 1) Scan added code lines relative to BASE (only "+"; removing old tech debt no longer false-positives; prints hits, exit 1)
-python -c "import subprocess,re,sys;pat=re.compile(r'skip\(|Skip\(|mark\.skip|xfail|\.only\(|\.todo\(|type:\s*ignore|ts-ignore|ts-nocheck|ts-expect-error|as any|eslint-disable|biome-ignore|#\s*noqa|pragma:\s*no\s*cover|#\[ignore\]|#\[allow\(');diff=subprocess.check_output(['git','diff','-U0',sys.argv[1]],text=True,encoding='utf-8',errors='replace');hits=[l for l in diff.splitlines() if l.startswith('+') and not l.startswith('+++') and pat.search(l)];print('\n'.join(hits)) if hits else None;sys.exit(1 if hits else 0)" <BASE>
+# 1) Scan added (+) lines relative to BASE (removing old tech debt never false-positives; prints file + line, exit 1)
+python -c "import subprocess,re,sys;sys.stdout.reconfigure(encoding='utf-8',errors='replace');pat=re.compile(r'skip\(|Skip\(|mark\.skip|\bxfail\b|\.only\(|\.todo\(|type:\s*ignore|pyright:\s*ignore|ts-ignore|ts-nocheck|ts-expect-error|\bas\s+any\b|\bas\s+unknown\s+as\b|eslint-disable|biome-ignore|#\s*noqa|//\s*nolint|pragma:\s*no\s*cover|#\[ignore\]|#\x21?\[allow\(');diff=subprocess.check_output(['git','diff','-U0',sys.argv[1]],text=True,encoding='utf-8',errors='replace');f='';hits=[(f:=l[6:]) and '' if l.startswith('+++ b/') else f'{f}: {l}' for l in diff.splitlines() if l.startswith('+++ b/') or (l.startswith('+') and not l.startswith('+++ ') and pat.search(l))];hits=[h for h in hits if h];print('\n'.join(hits)) if hits else None;sys.exit(1 if hits else 0)" <BASE>
 
-# 2) Scan files added in this task (pass the new file paths; prints hits, exit 1)
-python -c "import pathlib,re,sys;pat=re.compile(r'skip\(|Skip\(|mark\.skip|xfail|\.only\(|\.todo\(|type:\s*ignore|ts-ignore|ts-nocheck|ts-expect-error|as any|eslint-disable|biome-ignore|#\s*noqa|pragma:\s*no\s*cover|#\[ignore\]|#\[allow\(');hits=[f'{f}:{i}:{l.strip()}' for f in sys.argv[1:] for i,l in enumerate(pathlib.Path(f).read_text(encoding='utf-8',errors='replace').splitlines(),1) if pat.search(l)];print('\n'.join(hits)) if hits else None;sys.exit(1 if hits else 0)" <new file paths...>
+# 2) Scan new untracked files/dirs (pass new paths if PRE_STATUS had untracked files; omit args to scan all untracked)
+python -c "import pathlib,re,subprocess,sys;sys.stdout.reconfigure(encoding='utf-8',errors='replace');pat=re.compile(r'skip\(|Skip\(|mark\.skip|\bxfail\b|\.only\(|\.todo\(|type:\s*ignore|pyright:\s*ignore|ts-ignore|ts-nocheck|ts-expect-error|\bas\s+any\b|\bas\s+unknown\s+as\b|eslint-disable|biome-ignore|#\s*noqa|//\s*nolint|pragma:\s*no\s*cover|#\[ignore\]|#\x21?\[allow\(');args=sys.argv[1:] or subprocess.check_output(['git','ls-files','--others','--exclude-standard'],text=True,encoding='utf-8',errors='replace').splitlines();files=[q for a in args for p in [pathlib.Path(a)] for q in ([x for x in p.rglob('*') if x.is_file()] if p.is_dir() else ([p] if p.is_file() else []))];hits=[f'{p}:{i}:{l.strip()}' for p in files if b'\x00' not in p.read_bytes()[:4096] for i,l in enumerate(p.read_text(encoding='utf-8',errors='replace').splitlines(),1) if pat.search(l)];print('\n'.join(hits)) if hits else None;sys.exit(1 if hits else 0)" <new paths...>
 
-# 3) Deleted-assertion check (keyword scans cannot see "assert removed"; removal count must be 0 or explained line by line)
-python -c "import subprocess,sys;d=subprocess.check_output(['git','diff','-U0',sys.argv[1]],text=True,encoding='utf-8',errors='replace');rm=[l for l in d.splitlines() if l.startswith('-') and not l.startswith('---') and ('assert' in l or 'expect(' in l or 'should' in l)];print('\n'.join(rm)) if rm else None;print(f'removed_assertion_lines={len(rm)}');sys.exit(1 if rm else 0)" <BASE>
+# 3) Deleted-assertion check (catches removed assert / assert_* / expect( / .should without matching prose "should")
+python -c "import re,subprocess,sys;sys.stdout.reconfigure(encoding='utf-8',errors='replace');pat=re.compile(r'\bassert\b|\bassert_|expect\(|\.should\b');d=subprocess.check_output(['git','diff','-U0',sys.argv[1]],text=True,encoding='utf-8',errors='replace');rm=[l for l in d.splitlines() if l.startswith('-') and not l.startswith('--- ') and pat.search(l)];print('\n'.join(rm)) if rm else None;print(f'removed_assertion_lines={len(rm)}');sys.exit(1 if rm else 0)" <BASE>
 ```
 
-(Notes: scans 1 and 2 deliberately use `skip\(` and `mark\.skip` rather than the bare word `skip`, so pandas'
-`skipna=`/`skiprows=` do not false-positive. Scan 3 exists because an added-lines-only scan is blind to a quietly deleted
-assertion — it counts removed lines and must be explained if non-zero. Any remaining hit must be explained individually.)
+(Notes: word boundaries on `\bas\s+any\b`, `\bxfail\b`, and `\.should\b` prevent false positives on English comments
+like `"has any"`, `"was any"`, or `"should work"`, while `skip\(` / `mark\.skip` avoids pandas `skipna=`. UTF-8
+`stdout.reconfigure` prevents `cp950` `UnicodeEncodeError` on Windows, and `\x21` avoids interactive Bash `!` history
+expansion. Any legitimate hit must be explained individually.)
 
 ## Acceptance criteria: good vs bad
 
@@ -167,8 +175,8 @@ numberless, or unreplayable.
 | API works | POST returns 201, and a direct query of the test DB shows one new row with the expected status value | Verifies real state, not just a status code |
 | Both sides' tests are green | Consumer fixture validated against the producer's machine-readable schema (`S_producer ⊆ S_consumer`) | Stops contract drift instead of two hand-written mocks |
 | Performance improved | `alpha = log10(T(10N)/T(N))` = 1.02 (median of 5 after warmup), inside `[0.85, 1.30]` | Log slope resists cache effects and noise |
-| New version is faster | 5 interleaved old/new pairs, median 23% better, IQRs do not overlap | Interleaving defeats thermal throttling |
-| Nothing else broke | Existing suite 212 passed; `git diff --stat` touches 2 files; `git status --short` shows zero new junk vs `PRE_STATUS` | Regression + blast radius + dirty-repo protection |
+| New version is faster | 5 interleaved `AB / BA` pairs, paired speedup `d_i` median 23% (`p25(d_i)` = 19% > 0, `IQR(d_i)` = 4%) | Paired interleaving cancels thermal drift |
+| Nothing else broke | Existing suite 212 passed; `git diff --stat <BASE>` touches 2 files; `status --porcelain -uall` matches `PRE_STATUS` | Regression + blast radius + dirty-repo protection |
 | Types are fine | `mypy --strict` 0 errors; all three anti-cheat scans clean, `removed_assertion_lines=0` | Static gate + no lowered bar + no deleted assertions |
 | Run the script above | `python -m pytest tests/test_x.py` | One command, cross-platform |
 
