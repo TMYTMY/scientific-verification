@@ -2,6 +2,30 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
+## v3.5.0
+
+### Added — path-scoped tiering (one diff, several tiers)
+
+- A human-approved manifest, `.agents/verification-templates/tier1-scope.md`, lets a task tier each changed file on
+  its own. Manifest paths are Tier 1, and so is everything Tier 1 code calls or reads, directly or through other
+  files. The rest of the diff takes Tier 2 or Tier 3.
+- **The boundary is the human's.** Without an approved manifest (`Approved-by: TODO`, missing, untracked, or changed
+  against `BASE`) the whole task takes the highest tier any part of it reaches. The manifest only adds Tier 1 scope:
+  a file that fits the Tier 1 row by its own nature is Tier 1 whether listed or not.
+- **Doubt escalates.** Dynamic imports, reflection, config-driven dispatch, shared tables or queues, generated code
+  and an unfinished walk all resolve to Tier 1.
+- Static checks, the full regression run, the anti-cheat scans, the blast-radius check and `LOCK` still cover the
+  whole diff at every tier.
+- New [references/scoped-tiering.md](./references/scoped-tiering.md): manifest format, the dependency walk
+  (`git grep --untracked -l -w -F -e <handle> -- <manifest prefix>`), the doubt list, per-part gates, Task Card
+  evidence and a worked example. The Task Card gains an optional `Scope` line.
+
+### Known limits
+
+- The dependency walk is a text search, not a call graph. It is built to over-escalate; the cost of a miss is why
+  unresolved cases go up, never down.
+- The time saved is not measured. It depends on how much of a diff sits outside the Tier 1 boundary.
+
 ## v3.4.3
 
 ### Fixed — anti-cheat scan missed the `as any as X` double cast

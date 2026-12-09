@@ -1,7 +1,7 @@
 ---
 name: scientific-verification
 description: "Use when a coding (feature, bugfix, refactor, performance, script, API/UI) or data deliverable (report, SQL, sheet, dashboard, reconciliation, DAG/ETL) must be proven correct: falsify first and lock acceptance by hash, orthogonal redundancy, invariants, hermetic replay; ship anything machine-decidable without a human in the loop."
-version: 3.4.3
+version: 3.5.0
 author: "TMYTMY"
 license: MIT
 platforms: [linux, macos, windows]
@@ -11,7 +11,7 @@ metadata:
     category: productivity
 ---
 
-# Scientific Verification Gate v3.4.3
+# Scientific Verification Gate v3.5.0
 
 Prove that code, data and reports are correct with falsifiable experiments, mathematical invariants and machine
 determinism — instead of "eyeball review" and "should be fine".
@@ -66,6 +66,29 @@ Two independent axes. Do not conflate them.
 | **Tier 1** | Money flow, auth, DB migrations, core algorithms, external financial/data reports, production writes | all four gates (0A + 0B Mutation Check mandatory) + random/oracle sampling `N >= 200` |
 | **Tier 2** | Normal features, bugfixes, internal APIs, routine analysis reports, internal pipelines | gates 0A, 0B (spot-check `>= 1` core branch), 1, 3 + at least one core invariant + the domain checklist |
 | **Tier 3** | Pure UI styling, copy config, one-off diagnostic probes | build + lint + smoke check; probe results must be labelled "probe, did not pass the delivery gate" |
+
+#### Path-scoped tiering (one diff, several tiers)
+
+**Default: one task, one tier.** Every changed file carries the highest tier any file in the task reaches: one
+money-path file makes the report file changed beside it Tier 1 too.
+
+A project lifts that default with a human-approved manifest, `.agents/verification-templates/tier1-scope.md` (one
+path prefix per line, `Approved-by` not `TODO`). A manifest that is missing, untracked, still `TODO`, or changed
+against `BASE` leaves the default in force.
+
+With an approved manifest, tier each changed file on its own and give it the highest tier that applies:
+
+- **Tier 1** when its old or its new path sits under a manifest prefix; or code under a manifest prefix calls it or
+  reads what it writes, directly or through other files; or the file fits the Tier 1 row above by its own nature.
+  The manifest only adds Tier 1 scope: an unlisted money path is still Tier 1, and the gap goes in the report.
+- **Escalate on doubt**: a file the dependency walk cannot rule out is Tier 1 (dynamic imports, reflection,
+  config-driven dispatch, shared tables or queues, generated code, a walk stopped early).
+- Every other file takes Tier 2 or Tier 3 from the table above.
+
+The manifest belongs to the human: it stays identical to `BASE` through every task, and a change to it goes to the
+human as a proposal. Static checks, the full regression run, the anti-cheat scans, the blast-radius check and `LOCK`
+cover the whole diff at every tier. The walk, its evidence and a worked example:
+[references/scoped-tiering.md](./references/scoped-tiering.md).
 
 ### Axis 2: start rule (by traceability of acceptance and reversibility)
 
@@ -170,6 +193,7 @@ Domain detail: [references/coding.md](./references/coding.md) and [references/da
 ```markdown
 Goal: <one machine-readable spec: input / output / scope / concrete dates / timezone / boundary conditions>
 Tier: <1|2|3> | Start: <proceed / approved (template path) / awaiting confirmation before write>
+Scope (only with an approved tier1-scope.md): T1=<paths + why each> | T2=<paths> | T3=<paths>
 Acceptance (each with its source [SPEC#x] [Issue#n] [user's words] [template:name]):
 1. [Gate 0A falsification] <Red→Green record, baseline, or positive/negative control>
 2. [Gate 1 orthogonal] <path A vs path B + pre-set tolerance>
@@ -185,7 +209,8 @@ Examples & skeletons: [references/coding.md](./references/coding.md) and [refere
 
 ## Procedure (autonomous loop with bounded self-healing)
 
-1. **Route, card and worktree snapshot**: load matching reference + any `*-conventions` skill → set tier & start rule →
+1. **Route, card and worktree snapshot**: load matching reference + any `*-conventions` skill → set tier (per file
+   when a `tier1-scope.md` manifest is approved) & start rule →
    record `PRE_STATUS` (`git status --porcelain -uall`) and `BASE` (`git stash create` when dirty), confirm
    `.agents/scratch/` is excluded → write Task Card.
 2. **Pass Gate 0A and lock**: write every Gate 0/1/2 acceptance test or audit file in one pass → prove 0A pre-lock
@@ -231,12 +256,15 @@ Everything else decidable and locally reversible: verify it yourself, execute, a
 - **Always-true mocks & circular proof**: never mock the SUT, run the same query twice, or copy implementation into tests.
 - **Wrong goal / overclaimed sampling**: state the goal in one precise sentence; always report `N=` and `seed=`.
 - **Scalar stall counter**: scalar `E_t` misfires on `E_t ≡ 1` and stage unlocks; use `V_t` with high-water `S*`.
+- **Self-assigned scope**: an agent that draws its own Tier 1 boundary draws a narrow one. The boundary is the approved
+  manifest plus everything Tier 1 code depends on, and doubt escalates.
 - **Wounding a dirty repo or polluting replay**: never run `git checkout --`/`git clean` on `PRE_STATUS` user files, leave
   stray temp scripts in the worktree, or leave Tier 1 verifiers only in scratch.
 
 ## Verification (proof this skill is working)
 
 - Every formal delivery includes a complete Task Card with traced sources and `BASE` / `PRE_STATUS` / `LOCK`
+- A scoped delivery lists every changed file's tier with the search that placed it, and the manifest equals `BASE`
 - Gate 0A (pre-lock check) and Gate 0B (post-green PASS→FAIL mutation + `hash == PRE` edit-revert) both have real
   evidence, and `LOCK` matches 100% before and after (or re-lock reason is stated)
 - Pre-existing `PRE_STATUS` user files are intact, zero verification junk remains, and numbers carry `[read]`/`[computed]`/`[estimated ± error]`

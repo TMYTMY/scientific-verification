@@ -29,6 +29,10 @@ An agent skill (Hermes / Claude Code / Codex / Cursor compatible): a delivery ga
   least one core invariant
 - **Tier 3** — pure styling, copy config: build + lint + smoke check only
 
+One diff can carry several tiers. With a human-approved `tier1-scope.md` manifest, each changed file is tiered on its
+own: manifest paths and everything they depend on are Tier 1, doubt escalates, the rest drops to Tier 2 or 3. Without
+the manifest the whole task takes its highest tier. See [references/scoped-tiering.md](./references/scoped-tiering.md).
+
 ## The four gates
 
 | Gate | What it enforces |
@@ -69,6 +73,7 @@ Replay: python -m pytest tests/test_orders.py
 SKILL.md                Shared rules: claim types, tiering, the four gates, Task Card, self-healing, HITL boundary
 references/coding.md    Pure code: features, bugfixes, refactors, performance, API/UI, CLI, scripts
 references/data.md      Pure data: reports, sheets, dashboards, SQL, reconciliation, metric audits
+references/scoped-tiering.md   Several tiers in one diff: the manifest, the dependency walk, a worked example
 CHANGELOG.md            What changed per version
 ```
 
