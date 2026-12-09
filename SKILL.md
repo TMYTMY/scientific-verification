@@ -1,7 +1,7 @@
 ---
 name: scientific-verification
 description: "Use when a coding (feature, bugfix, refactor, performance, script, API/UI) or data deliverable (report, SQL, sheet, dashboard, reconciliation, DAG/ETL) must be proven correct: falsify first and lock acceptance by hash, orthogonal redundancy, invariants, hermetic replay; ship anything machine-decidable without a human in the loop."
-version: 3.4.1
+version: 3.4.2
 author: "TMYTMY"
 license: MIT
 platforms: [linux, macos, windows]

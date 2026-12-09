@@ -2,6 +2,17 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
+## v3.4.2
+
+### Fixed — anti-cheat `as any` prose false positive and Scan 2 missing-path fail-closed check
+
+- **Narrowed `as any` lookahead**: replaced bare `\bas\s+any\b` in Scans 1 and 2 with
+  `\bas\s+any\b(?=\s*(?:[).,;\]}:|&?+<>=]|//|/\*|\Z))` (using `\Z` instead of `$` to avoid shell variable expansion inside
+  double quotes), eliminating false positives on English comments such as `// handle input such as any file type` while
+  still catching every TypeScript `as any` expression context (delimiters, operators, inline comments, and line ends).
+- **Fail-closed missing-path check in Scan 2**: passing a non-existent or mistyped file/directory path now prints
+  `path not found: <path>` and exits with code `2` instead of silently skipping the path and exiting `0`.
+
 ## v3.4.1
 
 ### Fixed — Gate 0A task-type coverage and Gate 0B dirty-repo safety
