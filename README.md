@@ -32,17 +32,43 @@ An agent skill (Hermes / Claude Code / Codex / Cursor compatible): a delivery ga
 
 | Gate | What it enforces |
 |---|---|
-| **0 — Falsifiability & lock** | Red → Green for bugfixes, positive/negative controls, Mutation Check (with hash-verified revert), content-hash lock of acceptance files |
+| **0A — lock before implementation** | Write every Gate 0/1/2 test in one pass, prove it fails (Red, or positive/negative controls), fingerprint it, then implement |
+| **0B — mutation after green** | Break one line, watch a passing test go red, revert, and prove the file hash `== PRE` |
 | **1 — Orthogonal redundancy** | Two independent paths must agree; brute-force oracle; real state over mocked state; watch common-source bias |
-| **2 — Invariants** | Idempotence, reversibility, conservation, metamorphic properties, `diff = 0` on history |
+| **2 — Invariants** | Idempotence, reversibility, conservation, metamorphic properties, state-machine transitions, `diff = 0` on history |
 | **3 — Hermetic replay** | Frozen seed/clock/input, one zero-argument replay command, no repo pollution, no leftover temp files |
+
+## Quickstart (a filled Task Card)
+
+```markdown
+Goal: POST /orders rejects qty <= 0 with 422; existing qty >= 1 behaviour unchanged. Timezone: UTC.
+Tier: 2 | Start: proceed (source: issue #412)
+Acceptance (source in brackets):
+1. [0A] test_reject_zero_qty exits 1 before the fix (AssertionError: 201 != 422) [issue #412]; illegal-qty sample fails, valid order passes
+2. [1] handler returns 422 AND a direct DB query shows 0 rows inserted for that request [independent path: DB state, not the response]
+3. [2] idempotent retry: same request twice leaves exactly 1 order (conservation, no duplicate)
+4. [0B] mutation: `if qty < 1` -> `if qty < 0` flips test_reject_zero_qty back to PASS; hash == PRE after revert
+5. [domain] existing orders suite 212 passed; git diff --stat touches orders.py + test_orders.py only
+Lock: BASE=1a2b3c4 | PRE_STATUS=0 | LOCK=9f2c41ab test_orders.py (re-verified 100%)
+Evidence: pytest exit 0, 213 passed; mutation run exit 1; DB row counts 0 then 1 [read]
+Replay: python -m pytest tests/test_orders.py
+```
+
+## When NOT to use (and what it costs)
+
+- Exploration, spikes, throwaway prototypes, one-off scripts nobody depends on: the gates cost more than the artifact.
+- Tier 1 is genuinely slower — all four gates plus mutation plus `N >= 200` sampling is roughly 2–3× the delivery time of
+  "just ship it". That is the point for money flow and external reports; it is waste for a styling tweak.
+- If acceptance criteria cannot be traced to an external source and the work is not reversible, the skill deliberately
+  stops and asks instead of guessing.
 
 ## Repository layout
 
 ```
-SKILL.md                Shared rules: claim types, tiering, four gates, Task Card, self-healing, HITL boundary
+SKILL.md                Shared rules: claim types, tiering, the four gates, Task Card, self-healing, HITL boundary
 references/coding.md    Pure code: features, bugfixes, refactors, performance, API/UI, CLI, scripts
 references/data.md      Pure data: reports, sheets, dashboards, SQL, reconciliation, metric audits
+CHANGELOG.md            What changed per version
 ```
 
 Mixed work (DAG/ETL/pipelines, export scripts, report generators) reads both references.
@@ -63,6 +89,8 @@ git clone https://github.com/TMYTMY/scientific-verification.git \
 - Generic rules only: no company data, no real internal cases, no internal paths
 - Machine-decidable work goes to the machine; never fake verification of non-decidable work
 - Every conclusion carries real evidence (stdout, row counts, logs, HTTP codes, hashes); no evidence means "unverified"
+- Every command in this skill has been executed for real, including the positive and negative controls of the
+  anti-cheat scanners
 
 ## License
 
