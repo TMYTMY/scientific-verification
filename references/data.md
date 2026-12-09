@@ -3,7 +3,9 @@
 Applies to: reports, sheets, dashboards, SQL results, reconciliation, metric audits, and the data-accuracy half of mixed
 tasks (DAG/ETL/pipeline/export scripts).
 Shared rules (three claim types, two-axis tiering, four gates, Task Card, bounded self-healing, HITL) live in
-[SKILL.md](../SKILL.md); this file covers data specifics only.
+[SKILL.md](../SKILL.md); this file covers data specifics only. The full commands for `PRE` revert verification, the
+`LOCK` fingerprint and the `.git/info/exclude` setup stay in [SKILL.md](../SKILL.md) Gate 0A / Gate 0B / Gate 3 and
+are not repeated here.
 **Mixed-task reminder**: DAG/ETL/export program changes must also follow [references/coding.md](./coding.md) (static
 types/lint, code anti-cheat, `git diff/status` blast radius).
 
