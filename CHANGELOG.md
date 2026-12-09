@@ -2,6 +2,24 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
+## v3.7.2
+
+### Fixed — the numbers the harness quotes about itself are now the numbers it has
+
+- `harness/BACKTEST.md` claimed `19 / 19` harness mutants; the suite has had 20 since `M20` was added, and the
+  meta section now names `M20` (the hand-bumped version constant behind the v3.7.1 bug) and says why the meta copy
+  carries `SKILL.md`/`CHANGELOG.md`.
+- The speed section quoted a single `1.6x`. Re-measured on a second Linux host: **665 vs 474 ms = 1.4x** on the
+  400-file case. The ratio is host-dependent (cores, filesystem, git version), so the text now states both machines
+  and the honest range **1.4x–1.6x**, and says to re-run `bench.py` before quoting a figure elsewhere. The 60-file
+  row was not re-measured and is marked as such.
+- `harness/README.md` counts follow the suite: 26 scenarios (was 23), 20/20 mutants (was 19/19).
+
+### Known gap (tracked, not fixed here)
+
+Counts, the `NOT_COVERED` list and the exit-code text are still hand-maintained prose; nothing in the suite fails when
+they drift. Tracked in issue #3 with the intended fix (derive the counts, one meta mutant per claim).
+
 ## v3.7.1
 
 ### Fixed — the harness reported a stale version in every report

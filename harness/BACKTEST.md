@@ -58,11 +58,16 @@ What the v3.6 cases found in v3.5.1, by kind:
 
 ## Harness mutation score
 
-`selftest --meta`: **19 / 19** harness mutants killed. Each re-introduces a historical or plausible defect into a
+`selftest --meta`: **20 / 20** harness mutants killed. Each re-introduces a historical or plausible defect into a
 copy of the harness (the `as any as` lookahead, UTF-16 as binary, CRLF-normalised LOCK, manifest checked without the
 index, BASE from HEAD on a dirty tree, Python `//` as a comment, untracked files dropped, and so on). One mutant,
 dropping `core.quotepath=false`, survived the first run and turned out to be equivalent: every path-carrying git call
 uses `-z`. It is documented in `mutants/meta.py` and not counted.
+
+The newest mutant, `M20`, re-introduces the v3.7.1 bug: `run.py` reporting a hand-bumped version constant instead of
+the `SKILL.md` frontmatter, which is what let v3.7.0 ship a harness that named itself 3.6.0. It is killed by the
+version-consistency scenario, and the meta copy now carries `SKILL.md`/`CHANGELOG.md` so self-description checks run
+there instead of skipping themselves.
 
 ## Speed
 
@@ -73,6 +78,11 @@ three processes; "new" is one `run.py check`, which also verifies LOCK, PRE_HASH
 |---|---|---|---|
 | 400 files, 200 changed, 50 untracked | 962 ms | 615 ms | 1.6x |
 | 60 files, 5 changed, 2 untracked | 402 ms | 243 ms | 1.7x |
+
+These are the numbers from the machine the harness was built on. A second Linux host (Python 3.14) measured the same
+400-file case at **665 ms vs 474 ms, i.e. 1.4x**. Both the absolute times and the ratio move with the host (core
+count, filesystem, git version), so the honest claim is **1.4x–1.6x on the two machines measured**, not "1.6x"
+everywhere. Re-run `bench.py` before quoting a number for another machine; the 60-file row was not re-measured there.
 
 Where the time goes in the large case: `git diff -U0` itself is about 240 ms and is the floor. The gains come from one
 diff instead of two, `ls-files` overlapped with the diff, reading or fetching only files whose patch lines could
