@@ -15,6 +15,7 @@ All notable changes to this skill. Version numbers follow the skill's own frontm
   `coding.md`; it shrank from 22.7k to about 15.8k characters. The judgement prose (Gate 0A task types, Gate 0B,
   Gates 1–3, self-healing, HITL) is unchanged. New [references/manual-fallback.md](./references/manual-fallback.md)
   holds the by-hand snapshot/LOCK/manifest steps for installs without the harness.
+- weight: 16106 → 9677 tokens
 
 ### Added — a locked defect corpus, so "does it catch anything" is a number
 

@@ -30,8 +30,12 @@ Python). Everything here is what the harness does for you; doing it by hand is s
 - `LOCK`: re-hash and compare 100%.
 - Blast radius: `git diff --stat <BASE>` (when `BASE != N/A`) and `git -c core.quotepath=false status --porcelain -uall`
   against `PRE_STATUS`; re-hash every `PRE_HASHES` file.
-- Manifest: the three commands in [scoped-tiering.md](./scoped-tiering.md) must all exit `0`, and `Approved-by` is
-  not `TODO`.
+- Manifest: all three commands must exit `0`, and `Approved-by` is not `TODO`:
+  ```bash
+  git ls-files --error-unmatch .agents/verification-templates/tier1-scope.md
+  git diff --exit-code HEAD -- .agents/verification-templates/tier1-scope.md
+  git diff --cached --exit-code -- .agents/verification-templates/tier1-scope.md
+  ```
 - Anti-cheat scans: there is no manual equivalent worth trusting. The v3.5.1 one-liners (tag `v3.5.1`,
   `references/coding.md`) caught 47 of 73 locked defects with 8 false alarms in 21 controls
   ([BACKTEST.md](../harness/BACKTEST.md)). Clone the skill and run the harness, or write **"anti-cheat scans not run"**
