@@ -2,6 +2,22 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
+## v3.4.3
+
+### Fixed — anti-cheat scan missed the `as any as X` double cast
+
+- v3.4.2's delimiter lookahead `\bas\s+any\b(?=\s*(?:[).,;\]}:|&?+<>=]|//|/\*|\Z))` stops at ` as `, so a legitimate
+  TypeScript double cast (`const x = y as any as Foo;`) was silently ignored by Scans 1 and 2. The follow-set now includes
+  `as\b`, which restores that hit without reopening the English-prose false positive v3.4.2 fixed
+  (`// handle input such as any file type` still exits 0). Closes #1.
+
+### Changed — documented the scan's real nature
+
+- The notes under the scan block now state plainly that the `as any` check is a **regex heuristic, not a parser**: it
+  covers single casts and `as any as X` chains, but cannot reason about syntax, so any `as any` in a diff stays a
+  manual-review flag. This is the stopping rule for regex tuning — further precision needs AST-based checks
+  (TypeScript compiler API / `tree-sitter`), not another pattern iteration.
+
 ## v3.4.2
 
 ### Fixed — anti-cheat `as any` prose false positive and Scan 2 missing-path fail-closed check
