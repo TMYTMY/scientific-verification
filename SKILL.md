@@ -1,7 +1,7 @@
 ---
 name: scientific-verification
 description: "Use when a Coding（feature, bugfix, refactor, performance, script, API/UI）or data deliverable（report, SQL, sheet, dashboard, reconciliation, DAG/ETL）must be proven correct: falsify first and lock acceptance by hash, orthogonal redundancy, invariants, hermetic replay; ship anything machine-decidable without a human in the loop."
-version: 3.3.1
+version: 3.4.0
 author: "TMYTMY"
 license: MIT
 platforms: [linux, macos, windows]
@@ -11,7 +11,7 @@ metadata:
     category: productivity
 ---
 
-# Scientific Verification Gate v3.3
+# Scientific Verification Gate v3.4
 
 Prove that code, data and reports are correct with falsifiable experiments, mathematical invariants and machine
 determinism — instead of "eyeball review" and "should be fine".
@@ -29,10 +29,11 @@ domain detail is loaded on demand per the table below.
 
 **Organisation / project-level conventions (read first when present):**
 
-- If the project has `.agents/verification-templates/`, search it for an already-approved template of the same task type
-  before starting. If one exists, use it as the acceptance source `[template:name]` and proceed without asking.
-- If an organisation-convention skill is installed (e.g. the company's timezone, table names, terminology), load it too;
-  its concrete definitions override the generic defaults here.
+- If the project has `.agents/verification-templates/`, search it before starting for an already-approved template of the
+  same task type **whose approver field is not `TODO`**. If one exists, use it as the acceptance source
+  `[template:name]` and proceed without asking.
+- If an organisation-convention skill is installed (names end in `*-conventions` and record the company's timezone,
+  table names, architecture and terminology), load it too; its concrete definitions override the generic defaults here.
 - This file carries only generic rules. **Never write company data, real cases or internal paths into this file or
   `references/`.** Distilled real cases belong in the project's own template directory.
 
@@ -81,36 +82,42 @@ Two independent axes. Do not conflate them.
 
 ## The four scientific gates
 
-### Gate 0: Falsifiability and non-invasive acceptance lock
+### Gate 0: falsifiability and non-invasive acceptance lock (0A locks before implementation, 0B mutates after green)
 
 A test that always passes carries zero information. The verifier must first prove it can report failure, and the lock
-must not **smear git history or trip pre-commit hooks**:
+must not **smear git history, delete the user's uncommitted work, or trip pre-commit hooks**:
 
-- **Bugfix**: the reproduction test must run `exit != 0` **before** touching the implementation, and the failure reason
-  must match the target bug (not a syntax error or a missing package); it turns green only after the fix (Red → Green).
-- **New feature / data**:
-  - **Positive control**: feed at least one knowingly invalid negative sample (illegal input, injected bad data row);
-    the verifier must fail.
-  - **Negative control**: feed a known-good sample (e.g. an already-reconciled historical day); the verifier must not
-    raise a false alarm.
-  - **Mutation Check** (mandatory on Tier 1, recommended for one spot on Tier 2): temporarily break one line of core
-    logic (`>` → `>=`, invert a condition, delete a SQL exclusion clause), confirm the verifier fails, then revert at once.
-    - **The revert must itself be verified**: before breaking, run `git hash-object <impl file>` and record `PRE`; after
-      reverting, run it again and the result must equal `PRE` — otherwise **stop and fix, do not continue**. Forgetting
-      to revert a mutation ships deliberately broken code.
-- **Non-invasive acceptance lock (cross-platform, no WIP commit)**:
-  1. Record the baseline commit before starting: `git rev-parse --short HEAD` as `BASE` (`BASE=N/A` outside git).
-  2. After writing the tests / audit script / acceptance SQL / baseline snapshot and proving they can fail via the
-     controls above, **do not `git commit` a half-finished Red state**; fingerprint the file contents instead:
-     - With git (fastest, cross-platform, leaves branch and index alone): `git hash-object <acceptance file...>`
-     - Without git (portable fallback): `python -c "import hashlib,sys;[print(hashlib.sha256(open(f,'rb').read()).hexdigest()[:16],f) for f in sys.argv[1:]]" <acceptance file...>`
-  3. Record the `LOCK` fingerprint list on the Task Card. During implementation and debugging, **never** weaken an
-     assertion, delete a case, or add a skip.
-  4. Before delivery, re-run the same hash command over the same files; the fingerprint must match **100%**.
-  5. Exception: if implementation proves the test/acceptance script itself was wrong, the delivery report must state
-     plainly "old hash → new hash + reason", re-run the controls, and re-lock.
+- **Gate 0A (before implementation: write all acceptance, prove it fails, lock)**:
+  1. **Worktree baseline snapshot**: record `PRE_STATUS` (`git status --porcelain`). If the worktree is clean, set
+     `BASE` to `git rev-parse --short HEAD`; if it already holds uncommitted changes, take a side-effect-free snapshot
+     with `git stash create` and use that hash as `BASE` (fall back to `HEAD` when it returns an empty string).
+     **Never revert or clean anything that existed before you started** (`BASE=N/A` outside git).
+  2. **Write every acceptance file at once**: the tests or audit scripts/SQL needed by Gate 0 (reproduction,
+     positive/negative controls), Gate 1 (oracle, cross-layer state, two-path queries) and Gate 2 (invariants, boundary
+     matrix), all in one pass:
+     - **Bugfix**: the reproduction test must run `exit != 0` **before** touching the implementation, and the failure
+       reason must match the target bug (not a syntax error or a missing package).
+     - **New feature / data**: feeding at least one knowingly invalid sample (positive control) must fail; feeding a
+       known-good sample (negative control) must raise zero false alarms.
+  3. **Non-invasive content fingerprint lock (no WIP commit)**: hash every acceptance file and the baseline snapshot and
+     record them as the Task Card's `LOCK`:
+     - With git: `git hash-object <acceptance file...>`
+     - Without git: `python -c "import hashlib,sys;[print(hashlib.sha256(open(f,'rb').read()).hexdigest()[:16],f) for f in sys.argv[1:]]" <acceptance file...>`
+  4. During implementation and debugging, **never** weaken an assertion, delete a case, or add a skip. If the acceptance
+     file itself turns out to be wrong, the delivery report must state "old hash → new hash + reason", re-run the
+     controls, and re-lock through 0A.
 
-### Gate 1: Orthogonal redundancy
+- **Gate 0B (after everything is green: mutation sensitivity — mandatory on Tier 1, at least one spot on Tier 2)**:
+  1. Run it only once the implementation is complete and every test passes for real (mutating a half-finished Red state
+     proves nothing).
+  2. Before breaking anything, record `PRE` with `git hash-object <impl file>` (or SHA-256).
+  3. Temporarily break one line of core logic (`>` → `>=`, invert a condition, delete a SQL `WHERE` exclusion); confirm
+     the tests turn **FAIL (Red)** immediately.
+  4. **Mandatory revert verification**: restore the file, re-run the hash and require `== PRE` (stop and fix otherwise —
+     never ship with a mutation still in place), re-run to confirm the suite is green again, and finally re-verify the
+     acceptance fingerprints match the opening `LOCK` **100%**.
+
+### Gate 1: orthogonal redundancy
 
 The same logic or number must be cross-checked by **two independent mechanisms**:
 
@@ -121,7 +128,7 @@ The same logic or number must be cross-checked by **two independent mechanisms**
 - ⚠️ **Common-source bias**: if both paths read the same already-broken intermediate table, or share the same buggy
   helper, agreement proves nothing. At least one path must be truly independent in source, granularity or mechanism.
 
-### Gate 2: Invariants and properties
+### Gate 2: invariants and properties
 
 Single samples are easy to hit by luck or to hardcode; verify relations that hold for the whole input domain `∀x ∈ D`:
 
@@ -134,7 +141,7 @@ Single samples are easy to hit by luck or to hardcode; verify relations that hol
 
 Domain detail: [references/coding.md](./references/coding.md) and [references/data.md](./references/data.md).
 
-### Gate 3: Hermetic replayability
+### Gate 3: hermetic replayability
 
 - **Freeze environment and inputs**: fixed random `SEED`, injected/mocked system clock including timezone, locked input
   snapshot (with concrete date or file hash); `CURRENT_DATE`, `now()` and other floating values are forbidden.
@@ -152,11 +159,13 @@ Domain detail: [references/coding.md](./references/coding.md) and [references/da
   - **Scratch one-time setup (do not edit the repo `.gitignore`)**: before first use, add `.agents/scratch/` to the
     machine-local `.git/info/exclude`, otherwise `git status --short` reports `?? .agents/scratch/...` itself and the
     blast-radius check never passes:
-    ```
-    python -c "import subprocess,pathlib;p=pathlib.Path(subprocess.check_output(['git','rev-parse','--git-path','info/exclude'],text=True).strip());t=p.read_text() if p.exists() else '';p.parent.mkdir(parents=True,exist_ok=True);'.agents/scratch/' in t.splitlines() or p.write_text(t+('' if t.endswith('\n') or not t else '\n')+'.agents/scratch/\n')"
+    ```bash
+    python -c "import subprocess,pathlib;p=pathlib.Path(subprocess.check_output(['git','rev-parse','--git-path','info/exclude'],text=True,encoding='utf-8').strip());t=p.read_text(encoding='utf-8',errors='replace') if p.exists() else '';p.parent.mkdir(parents=True,exist_ok=True);'.agents/scratch/' in t.splitlines() or p.write_text(t+('' if t.endswith('\n') or not t else '\n')+'.agents/scratch/\n',encoding='utf-8')"
     ```
     Verify: `git check-ignore -q .agents/scratch/x` must exit 0. Note: do **not** exclude
     `.agents/verification-templates/` — approved templates must be committed for the long run. Skip this step outside git.
+    The command pins `encoding='utf-8'`; without it, a Traditional-Chinese Windows host (`cp950`) raises
+    `UnicodeDecodeError` on any character outside Big5.
 - **Cross-platform shell law**: delivery must include **one** copy-pasteable replay command, with `exit 0` as the only
   PASS signal. Never chain with `&&`/`;` on the command line (Windows PowerShell 5.1 has no `&&`, and `;` runs the next
   step after an error), and never use Bash-only prefixes like `VAR=x cmd`. The command must be run for real in the shell
@@ -168,11 +177,12 @@ Domain detail: [references/coding.md](./references/coding.md) and [references/da
 Goal: <one machine-readable spec: input / output / scope / concrete dates / timezone / boundary conditions>
 Tier: <1|2|3> | Start: <proceed / approved (template path) / awaiting confirmation before write>
 Acceptance (each with its source [SPEC#x] [Issue#n] [user's words] [template:name]):
-1. [Gate 0 falsification] <Red→Green record, or positive/negative control, or mutation result>
+1. [Gate 0A falsification] <Red→Green record, or positive/negative control>
 2. [Gate 1 orthogonal] <path A vs path B + pre-set tolerance>
-3. [Gate 2 invariant] <idempotence / conservation / metamorphic / diff=0 / continuity>
-4. [Domain check] <coding: regression suite + git diff/status | data: granularity / NULL / timezone / partitions (list both for mixed work)>
-Lock: BASE=<commit|N/A> | LOCK=<hash> <acceptance file> (re-verified 100% at delivery)
+3. [Gate 2 invariant] <idempotence / conservation / metamorphic / state machine / diff=0 / continuity>
+4. [Gate 0B mutation] <which line was broken, test flipped PASS→FAIL, hash == PRE after revert>
+5. [Domain check] <coding: regression suite + git diff/status | data: granularity / NULL / timezone / partitions (list both for mixed work)>
+Lock: BASE=<commit|stash hash|N/A> | PRE_STATUS=<dirty file count> | LOCK=<hash> <acceptance file> (re-verified 100% at delivery)
 Evidence: <real stdout excerpt, exit code, key metrics; tag numbers [read]/[computed]/[estimated ± error]; sampling as N=, seed=>
 Replay: <single zero-argument cross-platform command>
 ```
@@ -182,19 +192,27 @@ skeletons in [references/data.md](./references/data.md).
 
 ## Procedure (autonomous loop with bounded self-healing)
 
-1. **Route and card**: classify the task (load the matching reference) → set the tier → proceed or ask everything at once
-   per the start rule → record `BASE`, confirm `.agents/scratch/` is excluded → write the Task Card.
-2. **Pass Gate 0 and lock**: write tests/audit → run the Red or the controls for real (Tier 1 adds a mutation, then verify
-   the `PRE` hash after reverting) → run `git hash-object` (or Python SHA-256) to record the `LOCK` fingerprint.
-3. **Implement and pass every gate**: finish the implementation → run Gates 1–3 + the domain checklist → re-verify the
-   `LOCK` fingerprint is unchanged, keeping the real stdout and exit codes throughout.
-4. **Bounded self-healing (max 3 rounds)**: on any gate failure — "analyse the error → form a falsifiable root-cause
-   hypothesis → change the implementation (never touch a locked acceptance file) → **re-run every gate in full**" (this
-   stops fixing A from breaking B).
+1. **Route, card and worktree snapshot**: classify the task (load the matching reference and any `*-conventions` skill) →
+   set the tier → proceed or ask everything at once per the start rule → record `PRE_STATUS` and `BASE` (`git stash
+   create` when the worktree is dirty), confirm `.agents/scratch/` is excluded → write the Task Card.
+2. **Pass Gate 0A and lock**: write every Gate 0/1/2 acceptance test or audit file in one pass → run the Red or the
+   controls for real → record the `LOCK` fingerprint.
+3. **Implement, pass Gates 1–3 and Gate 0B**: finish the implementation → run Gates 1–3 + the domain checklist to green →
+   run the Gate 0B mutation check (record `PRE` → break → confirm FAIL → revert → require `== PRE` → re-run green) →
+   re-verify the `LOCK` fingerprint is unchanged.
+4. **Bounded self-healing (max 3 rounds, progress vector so it stops crying wolf)**:
+   - On any gate failure — "analyse the error → form a falsifiable root-cause hypothesis → change the implementation only
+     (never touch a locked acceptance file) → **re-run every gate in full**" (so fixing A cannot break B).
+   - Measure convergence with the lexicographic progress vector `V_t = (stage S_t, −failures E_t, fingerprint Sig_t)`,
+     where `S_t`: `1 = static/compile` → `2 = gate 0/unit` → `3 = oracle/invariant` → `4 = regression`. Any
+     `S_t > S_{t-1}` counts as real progress and resets the stall counter; inside one stage with `E_t = 1`, compare the
+     fingerprint `Sig_t = (file, line/step, error type)` instead.
    - **Three circuit-breakers** (any one stops the loop and hands back to a human; never blind-retry and burn tokens):
-     1. Two consecutive rounds with no reduction in failures (`E_t >= E_{t-1}`), or an `Error A <-> Error B` oscillation
-     2. Proof that two requirements, or a requirement and a system limit, are logically incompatible (no solution)
-     3. The fix would require a production write, deleting files, or a public API breaking change
+     1. **Same-stage stall or oscillation**: within one stage `S_t`, failures did not fall for two consecutive rounds
+        (`E_t >= E_{t-1}` with `E_t > 1`); or a single test/script (`E_t = 1`) is stuck on the same fingerprint for two
+        rounds; or `Sig_A ↔ Sig_B` is ping-ponging
+     2. **Logical incompatibility**: two requirements, or a requirement and a system limit, are provably unsolvable
+     3. **Out-of-bounds risk**: the fix would require a production write, deleting files, or a public API breaking change
    - **Four-part circuit-break report**:
      1. **Hypothesis**: where you believed the root cause was
      2. **Experiments**: which options were tried and the exact commands
@@ -222,8 +240,9 @@ Everything else that is decidable and locally reversible: verify it yourself, do
 
 - **Two-layer Goodhart**: weak tests written before locking (blocked by source traceability + mutation); assertions
   quietly edited after locking (blocked by `LOCK` content-hash comparison).
-- **Forgetting to revert a mutation**: deliberately broken code ends up in the delivery, and the failing test is then
-  misread as "the implementation has a bug", triggering more wrong edits. Always verify the `PRE` hash after reverting.
+- **Mutating at the wrong moment**: mutating a half-finished Red state fails both before and after the break, so it
+  carries zero information; the other half of this trap is forgetting to revert, which ships deliberately broken code.
+  Hence the 0A/0B split, and the `PRE` hash check after reverting.
 - **The verifier itself is broken**: on all-red or an implausibly high error rate, suspect the verifier's logic or the
   test environment (false positives) before touching the implementation — this is why Gate 0 mandates controls.
 - **Formal gate ≠ semantic gate**: HTTP 200, non-empty file, no exception thrown — none of that passes a gate (an empty
@@ -236,6 +255,11 @@ Everything else that is decidable and locally reversible: verify it yourself, do
   machine-readable sentence; resolve ambiguity before starting.
 - **Sampling ≠ global proof**: random tests must state `N=` and `seed=`; never present a sampling pass as "proven
   exhaustively".
+- **Circuit-breaking on a scalar failure count**: a single-test run has `E_t ≡ 1`, and stage advancement (compile error →
+  type errors → assertion errors) makes the count grow; a scalar test fires HITL by mistake. Use the stage + fingerprint
+  progress vector.
+- **Wounding a dirty repo**: running `git checkout --` or `git clean` just to leave `git status` tidy destroys the user's
+  uncommitted work irreversibly. Record `PRE_STATUS` + a `BASE` snapshot at the start and touch only your own files.
 - **Non-portable or repo-polluting replay**: a command that does not run in the current shell means no reproducibility;
   leaving unrelated temp scripts in the repo for acceptance breaks the blast radius; a Tier 1 verification script left
   only in scratch cannot be re-run later.
@@ -243,8 +267,9 @@ Everything else that is decidable and locally reversible: verify it yourself, do
 ## Verification (proof this skill is working)
 
 - Every formal delivery has a complete Task Card with a source on every acceptance line
-- Gate 0 has evidence (Red→Green or controls/mutation) and the `LOCK` file fingerprint is identical before and after
-  implementation (or the re-lock reason is stated); any mutated implementation file hashes equal to `PRE` after reverting
+- Gate 0A has evidence (Red or controls) and the `LOCK` fingerprint is identical before and after implementation (or the
+  re-lock reason is stated)
+- Gate 0B has evidence: the mutation flipped a test from PASS to FAIL, and the implementation hash equals `PRE` after reverting
 - At least one verification is an orthogonal two-path check with no common-source bias
 - Every delivered number is tagged `[read]` / `[computed]` / `[estimated ± error]`
 - Failures triggered the bounded self-healing loop (`<= 3` rounds), and a circuit-break ships the four-part report
