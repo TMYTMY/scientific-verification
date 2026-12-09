@@ -1,7 +1,7 @@
 ---
 name: scientific-verification
 description: "Use when a coding (feature, bugfix, refactor, performance, script, API/UI) or data deliverable (report, SQL, sheet, dashboard, reconciliation, DAG/ETL) must be proven correct: falsify first and lock acceptance by hash, orthogonal redundancy, invariants, hermetic replay; ship anything machine-decidable without a human in the loop."
-version: 3.6.0
+version: 3.7.0
 author: "TMYTMY"
 license: MIT
 platforms: [linux, macos, windows]
@@ -11,7 +11,7 @@ metadata:
     category: productivity
 ---
 
-# Scientific Verification Gate v3.6.0
+# Scientific Verification Gate v3.7.0
 
 Prove code, data, and reports correct via falsifiable experiments, mathematical invariants, and machine determinism. Four pillars: **falsify first, orthogonal redundancy, invariants, hermetic replay**. Shared rules and judgement calls live here; machine-decidable checks live in [harness/](./harness/README.md) (run, never re-type).
 
