@@ -11,7 +11,7 @@ metadata:
     category: productivity
 ---
 
-# Scientific Verification Gate v3.4
+# Scientific Verification Gate v3.4.3
 
 Prove that code, data and reports are correct with falsifiable experiments, mathematical invariants and machine
 determinism — instead of "eyeball review" and "should be fine".
