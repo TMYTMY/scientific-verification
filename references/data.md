@@ -14,16 +14,10 @@ types/lint, code anti-cheat, `git diff/status` blast radius).
 Data analysis may have no unit test; "falsification" means proving your **audit script / acceptance SQL catches real errors**:
 
 - **Gate 0A (pre-run controls & `LOCK`)**:
-  - **Positive control**: inject at least one row of known-bad data into a frozen snapshot or mock table (excluded
-    category, duplicate PK, `NULL`, out-of-range date); the audit must `exit 1` or pinpoint that row.
+  - **Positive control**: inject at least one row of known-bad data into `--input-snapshot` (excluded category, duplicate PK, `NULL`, out-of-range date); the audit must `exit 1` or pinpoint that row.
   - **Negative control**: run against a known-good historical baseline day; the audit must `exit 0` with zero false alarms.
-  - **Non-invasive lock**: record `PRE_STATUS` & `BASE`, then hash the audit script, acceptance SQL and baseline snapshot
-    into `LOCK` (even ad-hoc analyses save files under excluded `.agents/scratch/` rather than chat-only SQL; Tier 1
-    promotes them to repo assets or the report appendix — commands in [SKILL.md](../SKILL.md) Gates 0A & 3).
-- **Gate 0B (post-green SQL/DAG Mutation Check — mandatory on Tier 1, `>= 1` spot on Tier 2)**: once the pipeline/query
-  passes all gates, record `PRE`, temporarily drop one `WHERE` exclusion or corrupt a timezone offset to confirm
-  immediate failure, revert by edit (never `git checkout`) and verify `hash == PRE` + unchanged `LOCK`
-  (see [SKILL.md](../SKILL.md) Gate 0B).
+  - **Non-invasive lock (three separate artifacts)**: record `PRE_STATUS` (plus `PRE_HASHES` for untracked files) & `BASE`, then hash into `LOCK`: (1) the audit script / acceptance SQL, (2) the frozen **input fixture** (`--input-snapshot`, upstream rows fed into the query/DAG), and (3) the pre-change **historical baseline** (`--baseline`, frozen pre-change output for partitions before the effective date, `diff = 0`). Even ad-hoc analyses save files under excluded `.agents/scratch/` rather than chat-only SQL; Tier 1 promotes them to repo assets or the report appendix — commands in [SKILL.md](../SKILL.md) Gates 0A & 3.
+- **Gate 0B (post-green SQL/DAG Mutation Check — mandatory on Tier 1; on Tier 2 `>= 1` spot, or `>= 1` per new/refactored rule)**: once the pipeline/query passes all gates, record `PRE` of the query/DAG under test (`git hash-object --no-filters` or SHA-256), temporarily drop one `WHERE` exclusion or corrupt a timezone offset, and **execute the query/DAG live against `--input-snapshot`** (never read a pre-materialised post-change CSV that bypasses the mutated SQL) to confirm immediate failure; revert by edit (never `git checkout`) and verify `hash == PRE` + unchanged `LOCK` (see [SKILL.md](../SKILL.md) Gate 0B).
 
 ## Gate 1: independent recomputation and pre-set tolerance
 
@@ -67,9 +61,7 @@ tolerance set before starting):
 
 - **Kill floating time**: every date condition must hard-code a concrete `record_date`/partition value; `CURRENT_DATE`,
   `NOW()`, "yesterday" and other relative time are forbidden.
-- **Freeze inputs and parameters**: include the snapshot file path + SHA-256/blob hash, or explicitly record the base-table
-  partition version/query snapshot ID; parameters go into a config file (JSON/YAML) and the replay command takes zero
-  interactive arguments.
+- **Freeze inputs and parameters**: separate and record the **input fixture** path + hash (`--input-snapshot`), the pre-change **historical baseline** path + hash (`--baseline`), and the base-table partition version/query snapshot ID; parameters go into a config file (JSON/YAML) and the replay command takes zero interactive arguments while executing the query/DAG live against `--input-snapshot`.
 - **Template sedimentation**: a new metric definition approved by the user for the first time is stored in
   `.agents/verification-templates/<metric-or-report>.md` with `Approved-by: <human/date>` (`TODO` until approved); later
   reconciliations of the same kind reuse it with zero HITL.
@@ -176,9 +168,9 @@ Acceptance:
 5. [Domain checks]
    - [Coding] lint/types 0 errors; existing DAG tests pass; git diff --stat <BASE> + status --porcelain -uall vs PRE_STATUS cover only task files; all 3 anti-cheat scans clean
    - [Data] hourly timezone cutover; partition completeness; join key uniqueness; NULL counts on key columns
-Lock: BASE=<commit|stash hash> | PRE_STATUS=<dirty file count> | LOCK=<hash> <audit test / baseline file>
+Lock: BASE=<commit|stash hash|N/A> | PRE_STATUS=<dirty file count (PRE_HASHES verified)> | LOCK=<hash> <audit test / input fixture / historical baseline>
 Evidence: <real exit codes, diff row counts; tag numbers [read]/[computed]/[estimated ± error]>
-Replay: python -m pytest <audit test file> --snapshot=<frozen snapshot path>
+Replay: python -m pytest <audit test file> --input-snapshot=<frozen raw input> --baseline=<frozen pre-change baseline>
 ```
 
-Register `--snapshot` with `pytest_addoption` in `conftest.py` — no Bash-only `VAR=x` prefixes.
+Register `--input-snapshot` and `--baseline` with `pytest_addoption` in `conftest.py` — the test must execute the real SQL/DAG against `--input-snapshot` so Gate 0B mutations fail (no Bash-only `VAR=x` prefixes).

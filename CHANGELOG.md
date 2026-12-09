@@ -2,6 +2,39 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
+## v3.5.1
+
+### Fixed — dirty-worktree manifest bypass, untracked `PRE_STATUS` protection, and `git stash create` edge cases
+
+- `tier1-scope.md` is now verified against `HEAD` (`git diff --exit-code HEAD` and `git diff --cached --exit-code`), never `<BASE>`: a dirty worktree's pre-existing uncommitted edit to `tier1-scope.md` can no longer be absorbed into `git stash create` and silently self-approve or narrow scope.
+- Procedure Step 1 now snapshots `PRE_STATUS` (`git -c core.quotepath=false status --porcelain -uall`), `PRE_HASHES`, and `BASE` **before** validating the manifest and setting tiers.
+- Added `PRE_HASHES` for pre-existing untracked files (`git stash create` never snapshots untracked files, so status-only comparison missed content overwrites), plus a `BASE=N/A` + `PRE_HASHES` fallback when `HEAD` is unborn or `git stash create` fails on `git add -N` / unmerged index entries.
+- In [references/scoped-tiering.md](./references/scoped-tiering.md), `git grep` now omits `-w` on path, dotted, key, topic, or punctuation-terminated handles (e.g. `billing:lock:`) and quotes `-e "<handle>"` / `"<manifest prefix>"` so PowerShell 5.1 never treats `@scope/pkg` as splatting.
+
+### Fixed — Gate 0A/0B structural refactors, Tier 2 stub sensitivity, Python `.pyc` cache collisions, and data snapshot split
+
+- Structural refactors (moving modules, renaming symbols, changing signatures without compatibility re-exports) now resolve old→new dynamically via `importlib` inside the locked test or verify against a locked pre-move golden fixture, eliminating the Gate 0A `PASS` vs immutable `LOCK` deadlock.
+- When Gate 0A relies on `NotImplementedError` stubs or a `PASS` baseline, Gate 0B now requires `>= 1` mutation per new/refactored function or acceptance requirement even on Tier 2, closing the stub-sensitivity vacuum.
+- Added Python bytecode hygiene (`PYTHONDONTWRITEBYTECODE=1` / `python -B` from the first run, or removing `__pycache__` around mutations) so Python's 1-second integer `mtime` + byte-length `.pyc` header never loads stale bytecode on sub-second same-length mutations (`>` → `<`, `+` → `-`).
+- [references/data.md](./references/data.md) now cleanly separates `--input-snapshot` (frozen upstream input), `--baseline` (frozen pre-change baseline), and the live query/DAG under test so Gate 0B mutations never pass by reading a static output file.
+
+### Fixed — self-healing high-water vector `V* = (S*, −E*)` across `S = 1..5`
+
+- Replaced cross-stage raw `E_t >= E_{t-1}` comparison in Circuit-breaker #1 with strict lexicographic high-water tracking `V* = (S*, −E*) = max_{0 <= k < t} (S_k, −E_k)`: stage drops (`S_t < S*`) now count as stalls (closing the `S=3, E=5 → S=1, E=1 → S=3, E=10` build-break reset loop), while genuine recovery back toward `S*` no longer false-aborts.
+- Extended `S_t` to cover `S = 4` (existing regression) and `S = 5` (Gate 0B / replay / anti-cheat & blast radius), generalised `Sig_t` across all 5 stages, and aligned Check 4 (Regression) before Check 5 (Gate 0B + scans) in both `SKILL.md` and `references/coding.md`.
+
+### Fixed — anti-cheat scanner non-ASCII `quotepath`, UTF-16LE evasion, prose/code false positives, and missed cheats
+
+- Added `-c core.quotepath=false` and `ls-files -z` so non-ASCII (e.g. Traditional Chinese) filenames are never skipped in Scan 2 or misattributed to the preceding ASCII file in Scan 1.
+- Added UTF-16 BOM (`FF FE` / `FE FF`) decoding across Scans 1, 2, and 3 so PowerShell 5.1 `>` / `Out-File` files are scanned instead of ignored as binary.
+- Split code-token checks (`as any`, `as unknown as`, `<any>`, `assert True`, `expect(true).toBe(true)`) behind a single-pass string/comment stripper `sc`, catching `as any[]`, `a as any - b`, `as any satisfies`, etc. without false-positiving on English prose/comments; scoped comment/skip patterns (`# type: ignore`, `# ruff: noqa`, `# flake8: noqa`, `//lint:ignore`, `@unittest.expectedFailure`, `.failing(`, `.fixme(`, Go `t.SkipNow`/`t.Skipf`, Rust `#[ignore = "..."]`/`#[expect(`/`#[cfg_attr(..., allow(...))]`) without false-positiving on `.skip(offset)` or YAML `mismatch_type: ignore`.
+- Upgraded Scan 3 to per-hunk net removed-assertion counting across `assert`, `assert_*`, `unittest` camelCase `self.assert*`, `expect(`, `.should`, Jest matchers, and Go `require`/`t.Fatal`, allowing in-place assertion strengthening while catching deleted multi-line matchers.
+
+### Fixed — cross-platform portability and cross-file consistency
+
+- Switched `git hash-object` to `--no-filters` so `core.autocrlf=true` cannot hide `LF ↔ CRLF` file changes during Gate 0B revert checks.
+- Updated `.git/info/exclude` setup to write `**/.agents/scratch/` (working in monorepo subdirectories) while safely decoding existing UTF-16 or UTF-8-BOM exclude files; added `sys.stdout.reconfigure(encoding='utf-8', errors='replace')` to the without-git `LOCK` one-liner for `cp950` hosts; clarified `LOCK=N/A` when the entire task is Tier 3; and fixed [README.md](./README.md) De Morgan `or`, Quickstart domain checks, and single-line `git clone`.
+
 ## v3.5.0
 
 ### Added — path-scoped tiering (one diff, several tiers)

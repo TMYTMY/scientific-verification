@@ -18,15 +18,10 @@ Write, in one pass, the tests needed by Gate 0 (reproduction, negative cases), G
 real state, schema parity) and Gate 2 (invariants, stateful PBT, boundary matrix); prove pre-lock behaviour; then record
 `LOCK` (commands in [SKILL.md](../SKILL.md) Gate 0A):
 
-- **Bugfix (Red → Green)**: run the reproduction test first and keep the FAIL stdout; confirm the failure reason matches
-  the target bug description (not `ImportError`, a wrong path, or a syntax typo); it turns green only after the fix.
-- **New code feature**: define minimal target stubs/signatures so imports and types resolve, then run once to confirm
-  clean test collection and semantic Red (`AssertionError` / `NotImplementedError`); sensitivity is proven at Gate 0B
-  (for standalone verifier/audit scripts, run both positive and negative data controls up front).
-- **Refactor / performance**: run equivalence / oracle tests against the existing implementation before editing; they
-  must **PASS** to lock a valid baseline (sensitivity is proven at Gate 0B).
-- **Fingerprint lock**: record `LOCK` with `git hash-object <test files...>` (or Python SHA-256). **Do not create a
-  failing WIP git commit just to lock them.**
+- **Bugfix (Red → Green)**: run the reproduction test first and keep the FAIL stdout; confirm the failure reason matches the target bug description (not `ImportError`, a wrong path, or a syntax typo; if the fix introduces a new symbol/parameter/exception imported by the test, add only that minimal stub signature first); it turns green only after the fix.
+- **New code feature**: define minimal target stubs/signatures so imports and types resolve, then run once to confirm clean test collection and semantic Red (`AssertionError` / `NotImplementedError`); because a `NotImplementedError` stub proves zero bits of assertion sensitivity, Gate 0B must mutate `>= 1` core line per new function or acceptance requirement even on Tier 2 (for standalone verifier/audit scripts, run both positive and negative data controls up front).
+- **Refactor / performance**: for in-place refactors, run equivalence / oracle tests against the existing implementation before editing — they must **PASS** to lock a valid baseline (and Gate 0B must mutate `>= 1` core line per refactored function). For structural refactors (moving modules, renaming symbols, changing signatures without compatibility re-exports), either lock a golden output fixture from the old code before editing or resolve `old_path → new_path` dynamically via `importlib` inside the locked test so `LOCK` stays untouched after the move.
+- **Fingerprint lock**: record `LOCK` with `git hash-object --no-filters <test files...>` (or Python SHA-256). **Do not create a failing WIP git commit just to lock them.**
 
 ### 2. Implement, then the static gate
 
@@ -56,9 +51,9 @@ cases, Tier 1 `>= 200` cases.
 Unicode/emoji/special characters, timezone/cross-day/leap year/DST, duplicate input, out-of-order arrival,
 concurrent races.
 
-> **Tool hygiene**: Python `Hypothesis` must run with `@settings(database=None)` (or point the directory at
-> `.agents/scratch/hypothesis`). Otherwise a `.hypothesis/` cache appears in the repo root, dirties `git status` and
-> breaks `seed` reproducibility.
+> **Tool hygiene**:
+> - Python `Hypothesis` must run with `@settings(database=None)` (or point the directory at `.agents/scratch/hypothesis`). Otherwise a `.hypothesis/` cache appears in the repo root, dirties `git status` and breaks `seed` reproducibility.
+> - Python verification and Gate 0B mutation runs must set `PYTHONDONTWRITEBYTECODE=1` (`python -B`) from the first run (or delete `__pycache__` around edits): Python's 32-bit integer-second `mtime` + byte-length `.pyc` header silently serves stale bytecode on sub-second same-length mutations (`>` → `<`, `+` → `-`).
 
 **Independent verification (the dynamic path of Gate 1)**:
 
@@ -71,28 +66,19 @@ concurrent races.
   (OpenAPI/Protobuf/Zod/Pydantic), or take the fixture from the producer's real output, so that
   `S_producer ⊆ S_consumer` (this is what stops "both sides green, broken when joined").
 
-### 4. Gate 0B Mutation Check (only after everything is green)
+### 4. Existing regression
 
-Mandatory on Tier 1, `>= 1` spot on Tier 2. Target billing, permissions, state machines, core algorithms or key
-boundary conditions:
+Run the related existing suites before Gate 0B so mutations never run against an unverified regression-red tree (state the actual `passed` count).
 
-1. Record `PRE` with `git hash-object <impl file>` (or SHA-256).
-2. Break one line (`>` → `>=`, invert a condition, return a constant early, delete a SQL exclusion) and confirm the test
-   fails immediately.
-3. Undo that exact 1-line edit via editor or backup (**never** `git checkout` / `git restore`, which wipes uncommitted
-   implementation and dirty user edits), require the hash `== PRE`, re-run green, and re-verify `LOCK` is unchanged
-   (full sequence in [SKILL.md](../SKILL.md) Gate 0B).
+### 5. Gate 0B Mutation Check + blast radius + anti-cheat self-scan
 
-### 5. Regression + blast radius + anti-cheat self-scan
-
-- **Existing regression**: run the related existing suites and show that nothing broke (state the actual `passed` count).
-- **Blast radius, both checks** (`git diff` does not see files that were never `git add`ed, so run both):
-  1. `git diff --stat <BASE>` (`BASE` = the pre-work commit, or a `git stash create` snapshot when the worktree was
-     dirty): confirm tracked changes only cover this task.
-  2. `git status --porcelain -uall`: compare against `PRE_STATUS` and confirm **no unrelated untracked files were
-     added** (including inside subdirectories) and **no pre-existing user change was deleted or reverted**. One-off
-     verification scripts belong in `.agents/scratch/` (setup in [SKILL.md](../SKILL.md) Gate 3); a Tier 1 verification
-     script is a deliberate new asset and must be called out in the report.
+- **Gate 0B Mutation Check (only after everything is green)**: mandatory on Tier 1; on Tier 2 `>= 1` core branch (`>= 1` per new/refactored function or acceptance requirement whenever Gate 0A used a `NotImplementedError` stub or a `PASS` baseline). Target billing, permissions, state machines, core algorithms or key boundary conditions:
+  1. Record `PRE` with `git hash-object --no-filters <impl file>` (or SHA-256).
+  2. Break one line (`>` → `>=`, invert a condition, return a constant early, delete a SQL exclusion) — with `PYTHONDONTWRITEBYTECODE=1` / clean `__pycache__` for Python — and confirm the test fails immediately.
+  3. Undo that exact 1-line edit via editor or backup (**never** `git checkout` / `git restore`, which wipes uncommitted implementation and dirty user edits), require the hash `== PRE`, re-run green, and re-verify `LOCK` is unchanged (full sequence in [SKILL.md](../SKILL.md) Gate 0B).
+- **Blast radius, both checks** (`git diff` does not see files that were never `git add`ed, nor untracked contents when `BASE` came from `git stash create`, so run both):
+  1. `git diff --stat <BASE>` (when `BASE != N/A`; `BASE` = the pre-work commit, or a `git stash create` snapshot when tracked files were dirty): confirm tracked changes only cover this task.
+  2. `git -c core.quotepath=false status --porcelain -uall` and `PRE_HASHES`: compare against `PRE_STATUS` and `PRE_HASHES`, confirming **no unrelated untracked files were added** (including inside subdirectories) and **no pre-existing user file (tracked or untracked) was deleted, overwritten, or reverted**. One-off verification scripts belong in `.agents/scratch/` (setup in [SKILL.md](../SKILL.md) Gate 3); a Tier 1 verification script is a deliberate new asset and must be called out in the report.
 - **Zero leftover debug traces**: no `print`, `console.log`, `debugger`, or large commented-out blocks in the diff.
 
 ## Performance-specific
@@ -131,37 +117,28 @@ Pass every automated technical proxy first, then hand pure aesthetics to a human
 
 Violating any one of these voids the whole verification:
 
-1. **Never lower the bar to pass**: deleting/relaxing an existing assertion; adding `@skip`, `xfail`, `.only`, `.todo(`,
-   `# type: ignore`, `pyright: ignore`, `@ts-ignore`, `@ts-nocheck`, `@ts-expect-error`, `as any`, `as unknown as`,
-   `eslint-disable`, `biome-ignore`, `# noqa`, `//nolint`, `pragma: no cover`, Rust `#[ignore]`/`#[allow(`/`#![allow(`;
-   or disabling lint/type checks globally.
+1. **Never lower the bar to pass**: deleting/relaxing an existing assertion; writing tautological assertions (`assert True`, `expect(true).toBe(true)`); adding `@skip`, `skipIf`, `importorskip`, `skipTest`, `xit`/`xtest`, `xfail`, `@unittest.expectedFailure`, `.only`, `.todo(`, `.failing(`, `.fixme(`, Go `t.SkipNow`/`t.Skipf`/`//lint:ignore`, `# type: ignore`, `pyright: ignore`, `@ts-ignore`, `@ts-nocheck`, `@ts-expect-error`, `as any`, `as unknown as`, `<any>`, `eslint-disable`, `biome-ignore`, `# noqa`, `# ruff: noqa`, `# flake8: noqa`, `//nolint`, `pragma: no cover`, Rust `#[ignore]`/`#[ignore = "..."]`/`#[allow(`/`#![allow(`/`#[expect(`/`#![expect(`/`#[cfg_attr(..., allow(...))]`; or disabling lint/type checks globally.
 2. **Never mock the system under test (SUT)**: mocks belong only at the outermost boundary (third-party paid API,
    external network, system clock); never mock your own internal functions and answer yourself.
 3. **Never fabricate output**: every PASS count, coverage figure, benchmark and diff statistic must come from real command
    stdout — never from reading the code and assuming "it should pass".
-4. **Never edit or delete a locked acceptance file**: before delivery, re-run `git hash-object` (or SHA-256) and confirm
-   it matches the `LOCK` taken at the start.
+4. **Never edit or delete a locked acceptance file**: before delivery, re-run `git hash-object --no-filters` (or SHA-256)
+   and confirm it matches the `LOCK` taken at the start.
 
 **Pre-delivery anti-cheat self-scan** (run all three; `exit 0` means clean, or every hit must be explained in the report):
 
 ```bash
-# 1) Scan added (+) lines relative to BASE (removing old tech debt never false-positives; prints file + line, exit 1)
-python -c "import subprocess,re,sys;sys.stdout.reconfigure(encoding='utf-8',errors='replace');pat=re.compile(r'skip\(|Skip\(|mark\.skip|\bxfail\b|\.only\(|\.todo\(|type:\s*ignore|pyright:\s*ignore|ts-ignore|ts-nocheck|ts-expect-error|\bas\s+any\b(?=\s*(?:[).,;\]}:|&?+<>=]|//|/\*|\Z|as\b))|\bas\s+unknown\s+as\b|eslint-disable|biome-ignore|#\s*noqa|//\s*nolint|pragma:\s*no\s*cover|#\[ignore\]|#\x21?\[allow\(');diff=subprocess.check_output(['git','diff','-U0',sys.argv[1]],text=True,encoding='utf-8',errors='replace');f='';hits=[(f:=l[6:]) and '' if l.startswith('+++ b/') else f'{f}: {l}' for l in diff.splitlines() if l.startswith('+++ b/') or (l.startswith('+') and not l.startswith('+++ ') and pat.search(l))];hits=[h for h in hits if h];print('\n'.join(hits)) if hits else None;sys.exit(1 if hits else 0)" <BASE>
+# 1) Scan added (+) lines relative to BASE (handles non-ASCII paths & UTF-16 BOM; ignores removed tech debt; prints file + line, exit 1)
+python -c "import difflib,pathlib,re,subprocess,sys;sys.stdout.reconfigure(encoding='utf-8',errors='replace');pa=re.compile(r'(?:@|\b(?:pytest|unittest|mark|test|it|describe|context|suite)\.)skip(?:If|Unless|if)?\b|\b(?:pytest\.)?importorskip\s*\(|\.\s*skipTest\s*\(|(?:^|[^.\w])skip\s*\(\s*(?:[\x27\x22\)]|reason\s*=)|\bx(?:it|test|describe)\s*\(|\b(?:[tb]\.Skip|Skip(?:Now|f))\s*\(|\b(?:xfail|expectedFailure)\b|\b(?:test|it|describe)\.(?:failing|fixme)\b|\.(?:only|todo)\s*\(|#\s*type:\s*ignore|pyright:\s*ignore|ts-ignore|ts-nocheck|ts-expect-error|eslint-disable|biome-ignore|#(?:\s*(?:ruff|flake8)\s*:)?\s*noqa\b|//\s*(?:nolint|lint:ignore)\b|/\*\s*nolint\b|pragma:\s*no\s*cover|#\x21?\[\s*(?:ignore\b|allow\s*\(|expect\s*\(|cfg_attr\s*\([^]]*\b(?:allow|expect)\s*\()');pc=re.compile(r'\bas\s+any\b|\bas\s+unknown\s+as\b|(?:^|[^.\w])<\s*any\s*>\s*[\w(\x24\[{\x27\x22]|\bassert\s+True\b|\bexpect\s*\(\s*true\s*\)\s*\.\s*to(?:Be|Equal)\s*\(\s*true\s*\)');sc=lambda s:re.sub(r'^\s*\*+\s+[A-Za-z].*','',re.sub(r'(\x22(?:\x5c.|[^\x22\x5c])*\x22|\x27(?:\x5c.|[^\x27\x5c])*\x27)|(?://|#).*',lambda m:'\x22\x22' if m.group(1) else '',s));hit=lambda s:bool(pa.search(s) or pc.search(sc(s)));dec=lambda b:b.decode('utf-16' if b[:2] in (b'\xff\xfe',b'\xfe\xff') else 'utf-8-sig',errors='replace').splitlines();base=sys.argv[1];diff=subprocess.check_output(['git','-c','core.quotepath=false','diff','-U0',base],text=True,encoding='utf-8',errors='replace');f='';pf=lambda l:(t:=l[4:].strip('\x22')) and (t[2:] if t.startswith('b/') else t);hits=[(f:=pf(l)) and '' if l.startswith('+++ ') else f'{f}: {l}' for l in diff.splitlines() if l.startswith('+++ ') or (l.startswith('+') and not l.startswith('+++ ') and hit(l[1:]))];u16=[l.split(' and b/',1)[1][:-7].strip('\x22') for l in diff.splitlines() if l.startswith('Binary files ') and ' and b/' in l and l.endswith(' differ')];uh=[f'{u}: +{x[1:]}' for u in u16 for p in [pathlib.Path(u)] if p.is_file() for nb in [p.read_bytes()] if nb[:2] in (b'\xff\xfe',b'\xfe\xff') for r in [subprocess.run(['git','show',f'{base}:{u}'],capture_output=True)] for x in difflib.unified_diff(dec(r.stdout) if r.returncode==0 else [],dec(nb),n=0) if x.startswith('+') and not x.startswith('+++') and hit(x[1:])];hits=[h for h in hits+uh if h];print('\n'.join(hits)) if hits else None;sys.exit(1 if hits else 0)" <BASE>
 
-# 2) Scan new untracked files/dirs (pass new paths if PRE_STATUS had untracked files, or omit args to scan all; missing path exits 2)
-python -c "import pathlib,re,subprocess,sys;sys.stdout.reconfigure(encoding='utf-8',errors='replace');pat=re.compile(r'skip\(|Skip\(|mark\.skip|\bxfail\b|\.only\(|\.todo\(|type:\s*ignore|pyright:\s*ignore|ts-ignore|ts-nocheck|ts-expect-error|\bas\s+any\b(?=\s*(?:[).,;\]}:|&?+<>=]|//|/\*|\Z|as\b))|\bas\s+unknown\s+as\b|eslint-disable|biome-ignore|#\s*noqa|//\s*nolint|pragma:\s*no\s*cover|#\[ignore\]|#\x21?\[allow\(');miss=[a for a in sys.argv[1:] if not pathlib.Path(a).exists()];miss and (print('\n'.join(f'path not found: {m}' for m in miss)),sys.exit(2));args=sys.argv[1:] or subprocess.check_output(['git','ls-files','--others','--exclude-standard'],text=True,encoding='utf-8',errors='replace').splitlines();files=[q for a in args for p in [pathlib.Path(a)] for q in ([x for x in p.rglob('*') if x.is_file()] if p.is_dir() else ([p] if p.is_file() else []))];hits=[f'{p}:{i}:{l.strip()}' for p in files if b'\x00' not in p.read_bytes()[:4096] for i,l in enumerate(p.read_text(encoding='utf-8',errors='replace').splitlines(),1) if pat.search(l)];print('\n'.join(hits)) if hits else None;sys.exit(1 if hits else 0)" <new paths...>
+# 2) Scan new untracked files/dirs (pass new paths if PRE_STATUS had untracked files, or omit args to scan all via ls-files -z; missing path exits 2)
+python -c "import pathlib,re,subprocess,sys;sys.stdout.reconfigure(encoding='utf-8',errors='replace');pa=re.compile(r'(?:@|\b(?:pytest|unittest|mark|test|it|describe|context|suite)\.)skip(?:If|Unless|if)?\b|\b(?:pytest\.)?importorskip\s*\(|\.\s*skipTest\s*\(|(?:^|[^.\w])skip\s*\(\s*(?:[\x27\x22\)]|reason\s*=)|\bx(?:it|test|describe)\s*\(|\b(?:[tb]\.Skip|Skip(?:Now|f))\s*\(|\b(?:xfail|expectedFailure)\b|\b(?:test|it|describe)\.(?:failing|fixme)\b|\.(?:only|todo)\s*\(|#\s*type:\s*ignore|pyright:\s*ignore|ts-ignore|ts-nocheck|ts-expect-error|eslint-disable|biome-ignore|#(?:\s*(?:ruff|flake8)\s*:)?\s*noqa\b|//\s*(?:nolint|lint:ignore)\b|/\*\s*nolint\b|pragma:\s*no\s*cover|#\x21?\[\s*(?:ignore\b|allow\s*\(|expect\s*\(|cfg_attr\s*\([^]]*\b(?:allow|expect)\s*\()');pc=re.compile(r'\bas\s+any\b|\bas\s+unknown\s+as\b|(?:^|[^.\w])<\s*any\s*>\s*[\w(\x24\[{\x27\x22]|\bassert\s+True\b|\bexpect\s*\(\s*true\s*\)\s*\.\s*to(?:Be|Equal)\s*\(\s*true\s*\)');sc=lambda s:re.sub(r'^\s*\*+\s+[A-Za-z].*','',re.sub(r'(\x22(?:\x5c.|[^\x22\x5c])*\x22|\x27(?:\x5c.|[^\x27\x5c])*\x27)|(?://|#).*',lambda m:'\x22\x22' if m.group(1) else '',s));hit=lambda s:bool(pa.search(s) or pc.search(sc(s)));miss=[a for a in sys.argv[1:] if not pathlib.Path(a).exists()];miss and (print('\n'.join(f'path not found: {m}' for m in miss)),sys.exit(2));args=sys.argv[1:] or [x for x in subprocess.check_output(['git','-c','core.quotepath=false','ls-files','-z','--others','--exclude-standard'],text=True,encoding='utf-8',errors='replace').split('\x00') if x];files=[q for a in args for p in [pathlib.Path(a)] for q in ([x for x in p.rglob('*') if x.is_file()] if p.is_dir() else ([p] if p.is_file() else []))];rd=lambda b:b.decode('utf-16',errors='replace') if b[:2] in (b'\xff\xfe',b'\xfe\xff') else (b.decode('utf-8-sig',errors='replace') if b'\x00' not in b[:4096] else '');hits=[f'{p}:{i}:{l.strip()}' for p in files for t in [rd(p.read_bytes())] if t for i,l in enumerate(t.splitlines(),1) if hit(l)];print('\n'.join(hits)) if hits else None;sys.exit(1 if hits else 0)" <new paths...>
 
-# 3) Deleted-assertion check (catches removed assert / assert_* / expect( / .should without matching prose "should")
-python -c "import re,subprocess,sys;sys.stdout.reconfigure(encoding='utf-8',errors='replace');pat=re.compile(r'\bassert\b|\bassert_|expect\(|\.should\b');d=subprocess.check_output(['git','diff','-U0',sys.argv[1]],text=True,encoding='utf-8',errors='replace');rm=[l for l in d.splitlines() if l.startswith('-') and not l.startswith('--- ') and pat.search(l)];print('\n'.join(rm)) if rm else None;print(f'removed_assertion_lines={len(rm)}');sys.exit(1 if rm else 0)" <BASE>
+# 3) Per-hunk net deleted-assertion check (catches removed assert/assert_*/assertEqual/expect/matchers/Go require|t.Fatal while allowing in-place assertion strengthening)
+python -c "import difflib,pathlib,re,subprocess,sys;sys.stdout.reconfigure(encoding='utf-8',errors='replace');pat=re.compile(r'\bassert(?:_[A-Za-z0-9_]+|[A-Z][A-Za-z0-9_]*)?\b|expect\s*\(|\.should\b|\.(?:toBe|toEqual|toStrictEqual|toMatch|toContain|toThrow|toHave)\w*\s*\(|\b(?:require|assert)\.[A-Z]\w*\s*\(|\b[tb]\.(?:Fatal|Error)f?\s*\(');sc=lambda s:re.sub(r'^\s*\*+\s+[A-Za-z].*','',re.sub(r'(\x22(?:\x5c.|[^\x22\x5c])*\x22|\x27(?:\x5c.|[^\x27\x5c])*\x27)|(?://|#).*',lambda m:'\x22\x22' if m.group(1) else '',s));dec=lambda b:b.decode('utf-16' if b[:2] in (b'\xff\xfe',b'\xfe\xff') else 'utf-8-sig',errors='replace').splitlines();base=sys.argv[1];d=subprocess.check_output(['git','-c','core.quotepath=false','diff','-U0',base],text=True,encoding='utf-8',errors='replace');u16=[(l.split(' and b/',1)[1][:-7].strip('\x22'),1) if ' and b/' in l else (l[15:-21].strip('\x22'),0) for l in d.splitlines() if l.startswith('Binary files ') and l.endswith(' differ') and (' and b/' in l or (l.startswith('Binary files a/') and l.endswith(' and /dev/null differ')))];ud='\n'.join(x for u,ex in u16 for nb in [pathlib.Path(u).read_bytes() if ex and pathlib.Path(u).is_file() else b''] for r in [subprocess.run(['git','show',f'{base}:{u}'],capture_output=True)] if (nb[:2] in (b'\xff\xfe',b'\xfe\xff') or r.stdout[:2] in (b'\xff\xfe',b'\xfe\xff')) for x in difflib.unified_diff(dec(r.stdout) if r.returncode==0 else [],dec(nb) if nb else [],n=0));hunks=(d+'\n'+ud).split('\n@@ ');rm=[m for hk in hunks[1:] for ls in [hk.splitlines()[1:]] for ms in [[l for l in ls if l.startswith('-') and not l.startswith('---') and pat.search(sc(l[1:]))]] for ps in [[l for l in ls if l.startswith('+') and not l.startswith('+++') and pat.search(sc(l[1:]))]] if len(ms)>len(ps) for m in ms[:len(ms)-len(ps)]];print('\n'.join(rm)) if rm else None;print(f'removed_assertion_lines={len(rm)}');sys.exit(1 if rm else 0)" <BASE>
 ```
 
-(Notes: the `as any` scan is a **regex heuristic, not a parser** — it covers single casts and `as any as X` chains, but it
-cannot reason about syntax; treat any `as any` in the diff as a manual-review flag regardless of scan output. Delimiter/EOL/
-`as` lookahead (`\Z` avoids shell `$` expansion) plus word boundaries on `\bxfail\b` and
-`\.should\b` prevent false positives on English prose like `"such as any file"`, `"has any"`, or `"should work"`, while
-`skip\(` / `mark\.skip` avoids pandas `skipna=`. Scan 2 fails closed with `exit 2` (`path not found`) on mistyped paths.
-UTF-8 `stdout.reconfigure` prevents `cp950` `UnicodeEncodeError` on Windows, and `\x21` avoids interactive Bash `!`
-history expansion. Any legitimate hit must be explained individually.)
+(Notes: these remain **line-oriented regex heuristics, not a full AST parser** — multi-line block comments `/* ... */` without leading `*` cannot be parsed line-by-line, so manual diff review still applies, and any `as any` in a diff remains a manual-review flag. A single-pass string/comment stripper `sc` ensures `pc` checks `as any`, `as unknown as`, `<any>`, and tautological `assert True` / `expect(true).toBe(true)` only on code tokens — catching `as any[]`, `a as any - b`, `as any satisfies`, etc. without false positives on English prose or strings — while `pa` scans full lines for comment directives (`# type: ignore`, `# ruff: noqa`, `# flake8: noqa`, `//lint:ignore`, `@ts-*`, Rust `#[ignore = "..."]` / `#[expect(`, framework-qualified skips) without hitting `.skip(offset)` pagination or YAML `mismatch_type: ignore`. `-c core.quotepath=false` and `ls-files -z` preserve non-ASCII filenames; UTF-16 BOM (`FF FE` / `FE FF`) decoding inspects PowerShell 5.1 `Out-File`/`>` files instead of skipping them as binary; hex escapes `\x21`/`\x22`/`\x24`/`\x27`/`\x5c` avoid Bash `set -H` / double-quote backslash collapsing and PowerShell 5.1 quoting traps; and Scan 3 counts per-hunk net removed assertions across `assert`/`assert_*`/`assertEqual`/Jest matchers/Go `require`/`t.Fatal`. On `cp950` PowerShell 5.1, set `[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)` before capturing UTF-8 stdout into variables. Any legitimate hit must be explained individually.)
 
 ## Acceptance criteria: good vs bad
 
@@ -179,7 +156,7 @@ numberless, or unreplayable.
 | Both sides' tests are green | Consumer fixture validated against the producer's machine-readable schema (`S_producer ⊆ S_consumer`) | Stops contract drift instead of two hand-written mocks |
 | Performance improved | `alpha = log10(T(10N)/T(N))` = 1.02 (median of 5 after warmup), inside `[0.85, 1.30]` | Log slope resists cache effects and noise |
 | New version is faster | 5 interleaved `AB / BA` pairs, paired speedup `d_i` median 23% (`p25(d_i)` = 19% > 0, `IQR(d_i)` = 4%) | Paired interleaving cancels thermal drift |
-| Nothing else broke | Existing suite 212 passed; `git diff --stat <BASE>` touches 2 files; `status --porcelain -uall` matches `PRE_STATUS` | Regression + blast radius + dirty-repo protection |
+| Nothing else broke | Existing suite 212 passed; `git diff --stat <BASE>` touches 2 files; `status --porcelain -uall` & `PRE_HASHES` match `PRE_STATUS` | Regression + blast radius + dirty-repo protection |
 | Types are fine | `mypy --strict` 0 errors; all three anti-cheat scans clean, `removed_assertion_lines=0` | Static gate + no lowered bar + no deleted assertions |
 | Run the script above | `python -m pytest tests/test_x.py` | One command, cross-platform |
 

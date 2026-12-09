@@ -17,41 +17,42 @@ migrations/
 ```
 
 - One path prefix per line, relative to the repository root. A prefix covers every file beneath it.
-- The manifest counts only when git tracks it and this task has left it alone. Both commands exit `0`:
+- The manifest counts only when git tracks it and this task has left it alone relative to `HEAD` (both working tree and index). All three commands exit `0`:
 
   ```bash
   git ls-files --error-unmatch .agents/verification-templates/tier1-scope.md
-  git diff --exit-code <BASE> -- .agents/verification-templates/tier1-scope.md
+  git diff --exit-code HEAD -- .agents/verification-templates/tier1-scope.md
+  git diff --cached --exit-code -- .agents/verification-templates/tier1-scope.md
   ```
 
-  The first catches a manifest that was never added to git, which the second cannot see.
-- `Approved-by: TODO`, a missing file, or a non-zero exit from either command all mean the same thing: the manifest
-  is absent, and the whole task takes the highest tier any part of it reaches.
-- The human owns the content. When the walk shows the manifest is missing a path (an unlisted money path, a plugin
-  directory that Tier 1 code loads), treat that path as Tier 1 for this task and propose the line in the report.
+  The first catches an untracked manifest; the second and third compare against `HEAD` rather than `<BASE>` because on a dirty worktree `BASE` comes from `git stash create`, which would absorb a pre-existing uncommitted edit to `tier1-scope.md` and allow self-approval or scope narrowing.
+- `Approved-by: TODO`, a missing file, or a non-zero exit from any of the three commands all mean the same thing: the manifest is absent, and the whole task takes the highest tier any part of it reaches.
+- The human owns the content. When the walk shows the manifest is missing a path (an unlisted money path, a plugin directory that Tier 1 code loads), treat that path as Tier 1 for this task and propose the line in the report.
 
 ## The dependency walk
 
-Run it for every changed file that is outside the manifest prefixes and is below Tier 1 by its own nature. The
-direction is fixed: the question is whether Tier 1 code depends on this file. A file that only consumes Tier 1 code
-(it imports from a manifest path and displays the result) stays at its own tier.
+Run it for every changed file that is outside the manifest prefixes and is below Tier 1 by its own nature. The direction is fixed: the question is whether Tier 1 code depends on this file. A file that only consumes Tier 1 code (it imports from a manifest path and displays the result) stays at its own tier.
 
-1. **List the file's handles**: its import forms (`utils/rounding`, `utils.rounding`, `rounding`), every exported
-   name the diff adds, changes or removes, and every table, file, topic or key the file writes.
-2. **Search the manifest paths** for those handles:
+1. **List the file's handles**: its import forms (`utils/rounding`, `utils.rounding`, `rounding`), every exported name the diff adds, changes or removes, and every table, file, topic or key the file writes.
+2. **Search the manifest paths** for those handles (split bare identifiers from paths/keys, and quote every `-e "<handle>"` and `"<manifest prefix>"` argument so PowerShell 5.1 never treats `@scope/pkg` as splatting):
 
-   ```bash
-   git grep --untracked -l -w -F -e <handle> -e <handle> -- <manifest prefix> <manifest prefix>
-   ```
+   - **Bare identifier handles** (`[A-Za-z0-9_]+`, e.g. `"rounding"`, `"render_layout"`): keep `-w -F` so whole-word matching avoids `rounding_mode`:
+
+     ```bash
+     git grep --untracked -l -w -F -e "<identifier>" -- "<manifest prefix>"
+     ```
+
+   - **Path, dotted, key, topic or punctuation handles** (containing `/`, `.`, `:`, `@`, `-`, e.g. `"utils/rounding"`, `"utils.rounding"`, `"billing:lock:"`): **omit `-w`** and run fixed-string `-F` only, because `-w` requires word boundaries at both ends and silently misses prefixes ending in punctuation (such as `'billing:lock:'` inside `'billing:lock:user'`):
+
+     ```bash
+     git grep --untracked -l -F -e "<path-or-key>" -- "<manifest prefix>"
+     ```
 
    Exit `0` lists the Tier 1 files that reference a handle: the changed file is Tier 1. Exit `1` means no reference.
-3. **Follow dependents** on exit `1`: run the same command without the `--` pathspec to list every file that
-   references a handle, then repeat step 2 for each new dependent, using that dependent's import forms as handles.
-4. **Finish** when a search hits a manifest path (Tier 1) or when a round produces no new dependent (the file keeps
-   its own tier). A walk ended any other way leaves the file at Tier 1.
+3. **Follow dependents** on exit `1`: run the matching `-w -F` or `-F` search without the `--` pathspec to list every file that references a handle, then repeat step 2 for each new dependent, using that dependent's import forms as handles.
+4. **Finish** when a search hits a manifest path (Tier 1) or when a round produces no new dependent (the file keeps its own tier). A walk ended any other way leaves the file at Tier 1.
 
-`-w` matches whole words, so `rounding` leaves `rounding_mode` alone; `--untracked` includes files created in this
-task. A common name over-matches and escalates more files than strictly needed, which costs time and never coverage.
+`--untracked` includes files created in this task. A common name over-matches and escalates more files than strictly needed, which costs time and never coverage.
 
 ## Doubt: what the search cannot see
 
@@ -73,7 +74,7 @@ Tier 1. The lasting fix is a manifest line for what the mechanism reaches; propo
 | Tier 1 files | all four gates; Gate 0B on their core logic; sampling `N >= 200` on their properties |
 | Tier 2 files | the Tier 2 row of [SKILL.md](../SKILL.md): gates 0A, 0B spot (`>= 1`), 1, 3 + one core invariant |
 | Tier 3 files | build + lint + smoke check |
-| Whole diff, at every tier | static gate, full existing regression, three anti-cheat scans, blast radius, `LOCK`, one replay command |
+| Whole diff, at every tier | static gate, full existing regression, three anti-cheat scans, blast radius, `LOCK` (`LOCK=N/A` only when the whole diff is Tier 3), one replay command |
 
 ## Task Card evidence
 
@@ -85,7 +86,7 @@ Scope: T1=billing/invoice.py [manifest: billing/], utils/rounding.py [imported b
      | T2=reports/layout.py
 Evidence: walk reports/layout.py handles {reports/layout, reports.layout, layout, render_layout}
           vs billing/ auth/ migrations/ exit 1; dependents: cli/export_report.py (exit 1, no further dependent)
-          [read]; manifest tracked, diff vs BASE exit 0 [read]
+          [read]; manifest tracked, diff vs HEAD (worktree & cached) exit 0 [read]
 ```
 
 ## Worked example
@@ -105,5 +106,5 @@ Variations on the same task:
 | `utils/rounding.py` is imported only by `utils/money.py`, which `billing/tax.py` imports | Tier 1 through two hops |
 | `dashboards/widget.py` imports a `billing/` function and only displays the value | its own tier: consumer direction |
 | `billing/engine.py` loads `plugins.<name>` from deployment config | every changed file under `plugins/` is Tier 1 |
-| `billing/tax.py` moves to `finance/tax.py` | Tier 1: the old path is under a manifest prefix |
+| `billing/tax.py` moves to `finance/tax.py` | Tier 1: the old path is under a manifest prefix (locked equivalence test resolves old→new via `importlib` or checks a locked pre-move golden fixture) |
 | The manifest says `Approved-by: TODO`, or git does not track it | no manifest: all three files take Tier 1 |
