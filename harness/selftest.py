@@ -271,6 +271,13 @@ def run_meta(json_out):
         try:
             dst = os.path.join(tmp, "harness")
             shutil.copytree(HERE, dst, ignore=shutil.ignore_patterns("__pycache__"))
+            # Reproduce a real install: the skill root carries SKILL.md / CHANGELOG.md, which the
+            # self-description scenarios read. Without them those scenarios skip and a mutant that
+            # breaks self-description would survive as "not applicable" instead of being killed.
+            for extra in ("SKILL.md", "CHANGELOG.md"):
+                src_extra = os.path.join(os.path.dirname(HERE), extra)
+                if os.path.exists(src_extra):
+                    shutil.copy2(src_extra, os.path.join(tmp, extra))
             target = os.path.join(dst, *m["file"].split("/"))
             with open(target, encoding="utf-8") as f:
                 src = f.read()

@@ -54,4 +54,6 @@ MUTANTS = [
          new='elif raw[:1] == b"-" and not cur.rm_pre and _RM_PRE_B.search(raw) and False:'),
     dict(id="M19", file="checks/gitio.py", why="worktree root found one level too high",
          old="return os.path.normpath(d)", new="return os.path.normpath(os.path.dirname(d))"),
+    dict(id="M20", file="run.py", why="v3.7.1: version hand-bumped as a constant, so every report lied",
+         old="VERSION = _skill_version()", new='VERSION = "3.6.0"'),
 ]
