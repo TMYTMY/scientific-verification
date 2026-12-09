@@ -1,58 +1,68 @@
-# scientific-verification — 科學驗證把關
+# scientific-verification — Scientific Verification Gate
 
-以**可證偽實驗、數學不變量、機器確定性**證明 Coding 與數據交付正確，取代「人眼 Review」同「應該冇問題」。
+Prove that code, data and reports are correct with **falsifiable experiments, mathematical invariants and machine
+determinism** — instead of "eyeball review" and "should be fine".
 
-> A verification gate for coding and data deliverables: falsify first, two independent paths, invariants, sealed reproducibility.
+An agent skill (Hermes / Claude Code / Codex / Cursor compatible): a delivery gate for coding and data work.
 
-## 四條支柱
+## The four pillars
 
-1. **先證偽** — 假設交付係錯，先寫出會失敗的測試／查詢，再用 Hash 鎖定驗收條件
-2. **正交雙路徑** — 用兩個來源、演算法或工具算同一件事，結果必須一致
-3. **不變量** — 總和、row count、diff = 0、Schema、資源零洩漏等恆等式守住邊界
-4. **密封可重現** — 同一輸入、同一環境、同一版本，任何人重跑都得出同一個 hash
+1. **Falsify first** — assume the deliverable is wrong, write the test or query that fails, then lock the acceptance
+   criteria by content hash
+2. **Orthogonal redundancy** — compute the same thing through two independent sources, algorithms or tools; they must agree
+3. **Invariants** — sums, row counts, `diff = 0`, schema, zero resource leaks: identities that hold at the boundaries
+4. **Hermetic replay** — same input, same environment, same version: anyone re-running gets the same hash
 
-## 三類 Claim（最貴的錯誤係混淆）
+## Classify every claim (the most expensive mistake)
 
-| 類型 | 例子 | 驗法與決策權 |
+| Type | Examples | Who decides |
 |---|---|---|
-| 可判定 | 編譯、exit code、Schema、row count、diff = 0 | 機器 100% 驗，嚴禁推俾人眼 |
-| 半可判定 | 性能取捨、benchmark 分佈、指標口徑 | 機器出量化證據，按門檻過或交人拍板 |
-| 不可判定 | UI 美感、業務策略、優先次序 | 只可以由人定，唔好扮機器驗證 |
+| Decidable | compile/types, exit codes, schema, row counts, `diff = 0` | machine verifies 100%, never push it to human eyes |
+| Semi-decidable | performance trade-offs, benchmark distributions, metric definitions | machine produces the numbers; pass a pre-set threshold or escalate |
+| Non-decidable | UI aesthetics, business strategy, priority | human only — never pretend a machine verified it |
 
-## 驗證深度（按爆炸半徑）
+## Verification depth (by blast radius)
 
-- **Tier 1** — 金流、Auth、DB migration、核心演算法、對外財務／數據報告：四閘全開 ＋ Mutation Check ＋ 隨機／Oracle 抽樣 `N >= 200`
-- **Tier 2** — 一般 feature、bugfix、內部 API、常規分析報告：閘 0、1、3 ＋ 至少一條核心不變量
-- **Tier 3** — 純樣式微調、文案配置：唔使額外流程
+- **Tier 1** — money flow, auth, DB migrations, core algorithms, external financial/data reports: all four gates +
+  Mutation Check + random/oracle sampling `N >= 200`
+- **Tier 2** — normal features, bugfixes, internal APIs, routine analysis: gates 0, 1, 3 + at least one core invariant
+- **Tier 3** — pure styling, copy config: build + lint + smoke check only
 
-## 檔案結構
+## The four gates
+
+| Gate | What it enforces |
+|---|---|
+| **0 — Falsifiability & lock** | Red → Green for bugfixes, positive/negative controls, Mutation Check (with hash-verified revert), content-hash lock of acceptance files |
+| **1 — Orthogonal redundancy** | Two independent paths must agree; brute-force oracle; real state over mocked state; watch common-source bias |
+| **2 — Invariants** | Idempotence, reversibility, conservation, metamorphic properties, `diff = 0` on history |
+| **3 — Hermetic replay** | Frozen seed/clock/input, one zero-argument replay command, no repo pollution, no leftover temp files |
+
+## Repository layout
 
 ```
-SKILL.md                共通規則：Claim 分類、Tier 分級、四閘、Hash 鎖定驗收
-references/coding.md    純 Code 任務：功能、Bugfix、重構、性能、API／UI、CLI、腳本
-references/data.md      純數據任務：報告、Sheet、Dashboard、SQL、對數、指標稽核
+SKILL.md                Shared rules: claim types, tiering, four gates, Task Card, self-healing, HITL boundary
+references/coding.md    Pure code: features, bugfixes, refactors, performance, API/UI, CLI, scripts
+references/data.md      Pure data: reports, sheets, dashboards, SQL, reconciliation, metric audits
 ```
 
-混合任務（DAG／ETL／Pipeline、出數腳本、報表程式）兩份都讀。
+Mixed work (DAG/ETL/pipelines, export scripts, report generators) reads both references.
 
-## 用法
+## Install
 
-**Hermes Agent** — 放入 profile 的 skills 目錄：
+**Hermes Agent** — clone into the profile's skills directory:
 
 ```bash
 git clone https://github.com/TMYTMY/scientific-verification.git \
   ~/.hermes/skills/productivity/scientific-verification
 ```
 
-載入後在交付前問一句就會觸發：這件事點樣證明係對？
+**Other agents** — use `SKILL.md` as a rules file and attach the relevant `references/` file per task type.
 
-**其他 agent（Claude Code / Codex / Cursor 等）** — 將 `SKILL.md` 當作規則檔，`references/` 按任務類型附加。
+## Design principles
 
-## 設計原則
-
-- 只放通用規則：不寫入任何公司數據、真實個案或內部路徑
-- 可判定的事交機器，不可判定的事不要扮驗
-- 每個結論要附實跑證據（輸出、row 數、log、HTTP code、hash）；沒有證據就寫「未驗證」
+- Generic rules only: no company data, no real internal cases, no internal paths
+- Machine-decidable work goes to the machine; never fake verification of non-decidable work
+- Every conclusion carries real evidence (stdout, row counts, logs, HTTP codes, hashes); no evidence means "unverified"
 
 ## License
 
