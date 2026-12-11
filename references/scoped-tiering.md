@@ -1,6 +1,12 @@
 # Path-scoped tiering detail (references/scoped-tiering.md)
 
-Applies when `.agents/verification-templates/tier1-scope.md` is approved. Shared rule: [SKILL.md](../SKILL.md) Step 2. Scoped tiering puts Tier 1 cost only on files that can cause Tier 1 damage. The walk is a text-search heuristic, not a call graph, so unresolved cases escalate to Tier 1.
+Applies when `.agents/verification-templates/tier1-scope.md` is approved (shared rule: [SKILL.md](../SKILL.md) Step 2). Scoped tiering puts Tier 1 cost only on files that can cause Tier 1 damage. The walk is a text-search heuristic, not a call graph, so unresolved cases escalate to Tier 1.
+
+## Per-file tier assignment
+
+- **Tier 1** if old/new path sits under a manifest prefix (`run.py check` lists direct hits), manifest code calls/depends on it or reads what it writes (directly or transitively), or Tier 1 by nature (manifest only adds scope; report gaps).
+- **Escalate on doubt** to Tier 1: dynamic imports, reflection, config dispatch, shared tables/queues, generated code, or a walk stopped early.
+- **Otherwise**: Tier 2 or Tier 3 per Axis 1.
 
 ## The manifest
 
@@ -13,11 +19,11 @@ migrations/
 
 - One repo-root-relative path prefix per line (covers every file beneath it).
 - `run.py snapshot` and `run.py check` verify git-tracking, unchanged vs `HEAD` (worktree & index — never `BASE`, as `git stash create` absorbs dirty edits into `BASE` and would allow self-approval/scope narrowing), and `Approved-by != TODO`, list direct prefix hits (old/new path), and fail `check` if edited in-task. Missing/untracked/`TODO`/dirty leaves the default (highest tier across all files) in force. (Without harness, see [references/manual-fallback.md](./manual-fallback.md).)
-- Human owns the content: if the walk finds a missing Tier 1 path, treat it as Tier 1 for this task and propose the line in the report.
+- Human owns the manifest content: never edit it in-task; if the walk finds a missing Tier 1 path, treat it as Tier 1 for this task and propose the line in the report.
 
 ## The dependency walk
 
-Run for each changed file outside manifest prefixes and below Tier 1 by nature. Direction is fixed: **does Tier 1 code depend on it?** (A file that only consumes Tier 1 code stays at its own tier.)
+Run for each changed file outside manifest prefixes and below Tier 1 by nature. Direction is fixed: **does Tier 1 code depend on it?** (A pure consumer stays at its own tier.)
 
 1. **List handles**: import forms (`utils/rounding`, `utils.rounding`, `rounding`), added/changed/removed exports, and written tables/files/topics/keys.
 2. **Search manifest prefixes** (quote every `-e "<handle>"` and `"<manifest prefix>"` so PowerShell 5.1 never splats `@scope/pkg`):
@@ -35,7 +41,7 @@ Run for each changed file outside manifest prefixes and below Tier 1 by nature. 
 
 `--untracked` covers files created in-task; common-name over-matches only escalate extra files (costs time, never coverage).
 
-## Doubt: what the search cannot see
+## Doubt
 
 Inspect manifest paths once per task for:
 - dynamic imports / reflection (`importlib`, `__import__`, `getattr` on module, variable `require`)

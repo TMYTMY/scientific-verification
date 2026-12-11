@@ -1,10 +1,10 @@
 # Data verification detail (references/data.md)
 
-Applies to: reports, sheets, dashboards, SQL results, reconciliation, metric audits, and the data half of mixed tasks. Shared rules, `harness/run.py` commands, and Gate 0B revert sequence live in [SKILL.md](../SKILL.md). **Mixed tasks** (DAG/ETL/export scripts) must also follow [references/coding.md](./coding.md).
+Applies to: reports, sheets, dashboards, SQL results, reconciliation, metric audits, and the data half of mixed tasks. Shared rules: [SKILL.md](../SKILL.md); **Mixed tasks** (DAG/ETL/export scripts) also follow [references/coding.md](./coding.md).
 
-## Gate 0: how a data task is falsified and locked (0A pre-lock, 0B post-green)
+## Gate 0: falsifying and locking a data task
 
-Data tasks may lack unit tests; falsification means proving your **audit script / acceptance SQL catches real errors**:
+Data tasks may lack unit tests: falsification is proving your **audit script / acceptance SQL catches real errors**:
 
 - **Gate 0A (controls & 3-artifact `LOCK`)**:
   - **Positive control**: inject `>= 1` known-bad row into `--input-snapshot` (excluded category, dup PK, `NULL`, out-of-range date) → audit must `exit 1` or pinpoint it.
@@ -12,9 +12,15 @@ Data tasks may lack unit tests; falsification means proving your **audit script 
   - **Lock three artifacts**: `run.py snapshot` then `run.py lock` over (1) audit script/SQL, (2) frozen `--input-snapshot` (upstream rows), and (3) frozen pre-change `--baseline` (pre-effective partitions `diff = 0`). Save even ad-hoc SQL under `.agents/scratch/`; promote Tier 1 artifacts to repo assets or report appendix.
 - **Gate 0B (SQL/DAG Mutation Check)**: record `PRE`, drop 1 `WHERE` exclusion or corrupt a TZ offset, **execute the query/DAG live against `--input-snapshot`** (never read a pre-materialised post-change CSV), confirm failure, revert by edit (`== PRE`) and re-verify `LOCK` per [SKILL.md](../SKILL.md) Gate 0B.
 
+## Gate 0A pre-lock proof by task type (detail)
+
+Verifier controls: inject a bad row, keep a known-good day quiet ([SKILL.md](../SKILL.md) Gate 0A).
+
+- **Data / audit verifier**: `>= 1` invalid **positive control** injected into the verifier's own input (the output it audits, not the DAG's upstream input) fails; the bug repro against the old DAG is a separate Red; known-good historical **negative control** raises 0 false alarms. Lock verifier, frozen `--input-snapshot`, and pre-change `--baseline`; execute query/DAG live (never static post-change output).
+
 ## Gate 1: independent recomputation and pre-set tolerance
 
-Compute every key number via **two independent paths** (e.g. summary vs line-item group sums, warehouse base vs BI dashboard, line-item vs upstream raw events); never run the same SQL twice or use unverified prior output. To avoid **common-source bias**, `>= 1` path must reach further upstream to raw source or use a different aggregation granularity.
+Compute every key number via **two independent paths** (summary vs line-item sums, warehouse vs BI, line-item vs raw events); never run the same SQL twice or use unverified prior output. To avoid **common-source bias**, `>= 1` path must reach raw source or a different aggregation granularity.
 
 **Fix tolerance on the Task Card before starting** — never loosen it later:
 
@@ -40,7 +46,7 @@ Compute every key number via **two independent paths** (e.g. summary vs line-ite
 - **Freeze inputs & params**: record `--input-snapshot` path+hash, `--baseline` path+hash, base-table partition version/snapshot ID; put params in JSON/YAML config; replay takes 0 interactive args (fixed paths/flags are fine) and executes query/DAG live against `--input-snapshot`.
 - **Template sedimentation**: store newly approved metric definitions per [SKILL.md](../SKILL.md) Step 2 Axis 2.
 
-## The six data traps checklist (every item on Tier 1/2; write "N/A + reason" when not applicable)
+## The six data traps checklist (Tier 1/2; "N/A + reason" if not applicable)
 
 These six are where data work fails most often and a surface total hides the bug:
 
@@ -111,4 +117,4 @@ Lock: BASE=<commit|stash|N/A> | PRE_STATUS=<dirty count (PRE_HASHES ok)> | LOCK=
 Evidence: <real exit codes, diff counts; [read]/[computed]/[estimated ± error]>
 Replay: python -m pytest <audit test> --input-snapshot=<frozen raw input> --baseline=<frozen baseline>
 ```
-Register `--input-snapshot` and `--baseline` via `pytest_addoption` in `conftest.py`; execute real SQL/DAG against `--input-snapshot` (no Bash `VAR=x`).
+Register `--input-snapshot` and `--baseline` via `pytest_addoption` in `conftest.py`; run real SQL/DAG against `--input-snapshot` (no Bash `VAR=x`).

@@ -1,15 +1,15 @@
 # Coding verification detail (references/coding.md)
 
-Applies to: feature work, bugfixes, refactors, algorithms/performance, API, UI, CLI, automation scripts, and the code half of mixed tasks. Shared rules, `harness/run.py` commands, and Gate 0A/0B sequences live in [SKILL.md](../SKILL.md).
+Applies to: features, bugfixes, refactors, perf, API, UI, CLI, scripts, and the code half of mixed tasks. Shared rules and Gate 0A/0B sequences: [SKILL.md](../SKILL.md).
 
-## The five checks (in order; you may not call it done before all pass)
+## The five checks
 
 Order aligns with `LOCK`: **write all tests at once → lock → implement → mutate only after green**.
-Adding Gate 1/2 tests later breaks `LOCK`, mutating a Red state proves nothing, and `NotImplementedError` stubs prove zero assertion strength (why stub/PASS-baseline 0A requires per-function 0B mutations even on Tier 2).
+Adding Gate 1/2 tests later breaks `LOCK`, mutating a Red state proves nothing, and `NotImplementedError` stubs prove zero assertion strength (hence per-function 0B mutations for stub baselines, even on Tier 2).
 
 ### 1. Write all acceptance and lock (Gate 0A)
 
-Write Gate 0 (reproduction, negative cases), Gate 1 (brute-force oracle, cross-layer real state, schema parity), and Gate 2 (invariants, stateful PBT, boundary matrix) tests in one pass → prove pre-lock behaviour per [SKILL.md](../SKILL.md) Gate 0A → run `python <skill>/harness/run.py lock <test files...>` (no WIP commit).
+Write Gate 0 (reproduction, negative cases), Gate 1 (oracle, cross-layer state, schema parity) and Gate 2 (invariants, stateful PBT, boundary matrix) in one pass → prove pre-lock behaviour per [SKILL.md](../SKILL.md) Gate 0A → `python <skill>/harness/run.py lock <test files...>` (no WIP commit).
 
 ### 2. Implement, then the static gate
 
@@ -79,7 +79,7 @@ Violating any one voids the whole verification:
 3. **Never fabricate output**: every PASS count, coverage, benchmark, and diff stat must come from real stdout.
 4. **Never edit or delete a locked acceptance file**: verify `LOCK` matches before delivery.
 
-**Pre-delivery anti-cheat self-scan**: run `python <skill>/harness/run.py check` (exit `0` = clean; full rules in [harness/README.md](../harness/README.md) / `harness/checks/scanners.py`). Fix or explain every `path:line [rule] text` hit one by one; justify any `--exclude GLOB` or `--include-docs`. Scans are tokenised-line heuristics, not a parser: misses are possible and any `as any` in a diff stays a manual-review flag.
+**Pre-delivery anti-cheat self-scan**: run `python <skill>/harness/run.py check` (exit `0` = clean; full rules in [harness/README.md](../harness/README.md) / `harness/checks/scanners.py`). Fix or explain every `path:line [rule] text` hit one by one; justify any `--exclude GLOB` or `--include-docs`. Scans are tokenised-line heuristics, not a parser: misses are possible; any `as any` stays a manual-review flag.
 
 ## Acceptance criteria: good vs bad
 
@@ -96,3 +96,12 @@ Left-column items are rejected (unfalsifiable, numberless, or unreplayable):
 | Run script above | `python -m pytest tests/test_x.py` |
 
 (Numbers are format examples, not thresholds.)
+
+## Gate 0A pre-lock proof by task type (detail)
+
+Evidence rules per type; the cap and the sequence are in [SKILL.md](../SKILL.md) Gate 0A.
+
+- **Bugfix**: repro exits `!= 0` before touching impl for target bug reason (not syntax/import/package error; add minimal stub signature first only if fix adds a new imported symbol/param/exception).
+- **New code feature**: add minimal stubs/signatures so imports/types resolve, run once for clean collection + semantic Red (a failure raised by the acceptance's own assertion or expected-exception check, never a collection/import/syntax/fixture error; e.g. pytest `Failed: DID NOT RAISE` counts, `ModuleNotFoundError` does not); prove 0B sensitivity across `>= 1` core line per new fn/req even on Tier 2 (standalone verifiers run positive+negative controls up front).
+- **Refactor / performance**: **in-place** (same path/signature) → equivalence/oracle tests **PASS** on existing code; a speed-up acceptance is the Red part (old impl for the A/B comparison comes from `git show BASE:<file>` into `.agents/scratch/`, never copied into the test) (+ 0B `>= 1` mutation/refactored fn); **structural** (move/rename/signature change without re-exports) → lock pre-edit golden fixture or resolve `old_path → new_path` via `importlib` inside locked test.
+- **Other shapes**: removal/deprecation → Red = acceptance asserting the removal (import/endpoint/flag gone); dependency upgrade → in-place refactor; bugfix + refactor → prove each part by its own row; flaky bug → Red via fixed seed or an N-run loop with the observed failure rate.

@@ -38,7 +38,4 @@ Python). Everything here is what the harness does for you; doing it by hand is s
   git diff --exit-code HEAD -- .agents/verification-templates/tier1-scope.md
   git diff --cached --exit-code -- .agents/verification-templates/tier1-scope.md
   ```
-- Anti-cheat scans: there is no manual equivalent worth trusting. The v3.5.1 one-liners (tag `v3.5.1`,
-  `references/coding.md`) caught 47 of 73 locked defects with 8 false alarms in 21 controls
-  ([BACKTEST.md](../harness/BACKTEST.md)). Clone the skill and run the harness, or write **"anti-cheat scans not run"**
-  in the report. Never claim a clean scan you did not run.
+- Anti-cheat scans: no manual equivalent is worth trusting (the v3.5.1 one-liners, `v3.5.1`, `references/coding.md`, hit 47/73 defects with 8 false alarms in 21 controls; [BACKTEST.md](../harness/BACKTEST.md)). Clone the skill and run the harness, or write **"anti-cheat scans not run"**; never claim a clean scan you did not run.
