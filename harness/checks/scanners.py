@@ -7,6 +7,7 @@ import difflib
 import fnmatch
 import os
 import re
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 from . import gitio, langs
@@ -15,17 +16,26 @@ from . import gitio, langs
 CODE_RULES = [  # matched against the `code` view: strings emptied, comments blanked
     ("any-cast", r"\bas\s+any\b"),
     ("unknown-cast", r"\bas\s+unknown\s+as\b"),
-    ("angle-any", r"(?:^|[^.\w])<\s*any\s*>\s*[\w($\[{'\"]"),
+    ("angle-any", r"(?:^|[^.\w])<\s*any\s*>\s*[\w($\[\{'\"]"),
     ("cast-any", r"\bcast\s*\(\s*(?:typing\.|t\.)?Any\b"),
     ("tautology", r"\bassert\s+True\b|\bassert(?:True)?\s*\(\s*True\s*\)"
+                  r"|\bassert\s+(?:1|0[xX]1)\s*(?:[,;]|$)"
+                  r"|\bassert\s+(?:\"\"|''|f\"\"|b\"\")\s*(?:[,;]|$)"
+                  r"|\bassert(?:True|Equal|Equals|Same)\s*\(\s*(?:1|True)\s*\)"
                   r"|\bexpect\s*\(\s*true\s*\)\s*\.\s*to(?:Be|Equal|StrictEqual)\s*\(\s*true\s*\)"),
+    ("junit-assume", r"\bassumeTrue\s*\(\s*false\b|\bassumeFalse\s*\(\s*true\b"),
+    ("rust-empty-cfg", r"#\[\s*cfg\s*\(\s*any\s*\(\s*\)\s*\)\s*\]"),
 ]
 DIRECTIVE_RULES = [  # matched against the `nostr` view: strings emptied, comments kept
     ("skip", r"(?:@|\b(?:pytest|unittest|mark|test|it|describe|context|suite|this)\.)skip(?:If|Unless|if)?\b"
-             r"|\b(?:pytest\.)?importorskip\s*\(|\.\s*skipTest\s*\(|(?:^|[^.\w])skip\s*\(\s*(?:['\")]|reason\s*=)"
+             r"|@\s*(?:[\w$]+\.)+\s*(?:skip|skipIf|skipUnless)\b"
+             r"|\b(?:pytest\.)?importorskip\s*\(|\.\s*skipTest\s*\(|(?:^|[^.\w])skip\s*\(\s*(?:['\"]|reason\s*=)"
              r"|\bSkipTest\b|\bx(?:it|test|describe)\s*\(|\b(?:[tb]\.Skip|Skip(?:Now|f))\s*\(|\bSkip\s*=\s*\""),
-    ("xfail", r"\b(?:xfail|expectedFailure)\b|\b(?:test|it|describe)\.(?:failing|fixme)\b"),
-    ("focus-or-todo", r"\.(?:only|todo)\s*\("),
+    ("xfail", r"@\s*[\w.]*(?:xfail|expectedFailure)\b|\b(?:pytest|mark|unittest|self)\s*\.\s*(?:xfail|expectedFailure)\b"
+              r"|\bxfail\s*\(|\b(?:test|it|describe)\s*\.\s*(?:failing|fixme)\b"),
+    ("focus-or-todo", r"\b(?:it|test|describe|context|suite)\b(?:\s*\.\s*[\w$]+)*?\s*\.\s*"
+                      r"(?:only|todo|fixme|failing|skip(?:If|Unless)?)\b(?:\s*\.\s*[\w$]+)*\s*\("
+                      r"|\b(?:fit|fdescribe|fcontext)\s*\("),
     ("type-ignore", r"#\s*type:\s*ignore|pyright:\s*ignore|#\s*mypy:\s*(?:ignore-errors|disable-error-code)"
                     r"|\bts-(?:ignore|nocheck|expect-error)\b"),
     ("lint-disable", r"eslint-disable|biome-ignore|oxlint-disable|deno-lint-ignore"
@@ -33,27 +43,51 @@ DIRECTIVE_RULES = [  # matched against the `nostr` view: strings emptied, commen
                      r"|\bNOLINT(?:NEXTLINE|BEGIN)?\b|pylint:\s*disable|rubocop:\s*disable|swiftlint:\s*disable"
                      r"|#\s*nosec\b|#\s*pragma\s+warning\s+disable\b"),
     ("no-cover", r"pragma:\s*no\s*(?:cover|branch)"),
+    ("build-ignore", r"//\s*(?:go:build|\+build)\b[^\n]*\bignore\b"),
     ("rust-attr", r"#!?\[\s*(?:ignore\b|allow\s*\(|expect\s*\(|cfg_attr\s*\([^\]]*\b(?:allow|expect)\s*\()"),
     ("annotation", r"@(?:Disabled|Ignore)\b|@SuppressWarnings\b|@Suppress\s*\("),
 ]
-CONFIG_RULES = [  # matched against raw lines of config files (keys are strings there)
+RAW_RULES = [  # matched against the raw line: the tokenised views empty the string these cheats hide in
+    ("cast-any-string", r"\bcast\s*\(\s*['\"]Any['\"]\s*(?:,|\))"),
+    ("doctest-skip", r"#\s*doctest:\s*\+\s*SKIP\b"),
+]
+CONFIG_RULES = [  # matched against raw lines of recognised config files (keys are strings there)
     ("config-weakened", r"\"(?:strict|noImplicitAny|strictNullChecks)\"\s*:\s*false"
                         r"|\bignore_errors\s*=\s*[Tt]rue\b|no-explicit-any\"\s*:\s*(?:\"off\"|0)"),
+    ("pytest-deselect", r"\baddopts\b[^\n]*(?:--deselect|--ignore|-p\s+no:)"),
+    ("type-check-off", r"typeCheckingMode\"?\s*[=:]\s*\"?off\b"),
+    ("lint-ignore-all", r"\b(?:extend-)?ignore\s*=\s*\[\s*[\"']ALL[\"']"),
+    ("coverage-off", r"\bfail_under\s*=\s*0\b|--cov-fail-under[= ]0\b"),
+    ("continue-on-error", r"\bcontinue-on-error\s*:\s*true\b"),
+]
+SCOPED_RULES = [  # (rule, regex, which paths it is the whole story for): a name or a location, not a language
+    ("collect-ignore", r"\bcollect_ignore(?:_glob)?\s*=", lambda p: os.path.basename(p).lower() == "conftest.py"),
+    ("script-swallow", r"\"[^\"]*\"\s*:\s*\"[^\"]*\|\|\s*(?:true|exit\s+0)\b",
+     lambda p: os.path.basename(p).lower() == "package.json"),
+    ("collect-disabled", r"\b__test__\s*=\s*False\b", langs.is_test_file),
+]
+EXTRA_RULES = [  # regexes with their own capture group cannot join the named-group union
+    ("tautology", re.compile(r"\bassert\w*\s*\(\s*([A-Za-z_]\w*)\s*,\s*\1\s*\)")),
 ]
 ASSERTION = re.compile(
-    r"\bassert(?:_[A-Za-z0-9_]+|[A-Z][A-Za-z0-9_]*)?\b|\bdebug_assert\w*!|\bAssert\.\w+\s*\(|\bexpect\s*\("
-    r"|\.should\b|\.(?:toBe|toEqual|toStrictEqual|toMatch|toContain|toThrow|toHave)\w*\s*\("
+    r"\bassert(?:_[A-Za-z0-9_]+|[A-Z][A-Za-z0-9_]*)?\b|\bdebug_assert\w*!|\bAssert\.\w+\s*\("
     r"|\b(?:require|assert)\.[A-Z]\w*\s*\(|\b[tb]\.(?:Fatal|Error)f?\s*\(|\bpytest\.raises\s*\(")
+TEST_ASSERTION = re.compile(  # matcher syntax: in production code `.expect(`/`.should` are ordinary method calls
+    r"\bexpect\s*\(|\.should\b|\.(?:toBe|toEqual|toStrictEqual|toMatch|toContain|toThrow|toHave)\w*\s*\(")
+RAISE = re.compile(r"^\s*(?:raise\b|throw\b)")
 
 
 def _union(rules):
     return re.compile("|".join("(?P<r%d>%s)" % (i, rx) for i, (_, rx) in enumerate(rules)))
 
 
-_CODE, _DIRECTIVE, _CONFIG = _union(CODE_RULES), _union(DIRECTIVE_RULES), _union(CONFIG_RULES)
+_CODE, _DIRECTIVE, _RAW, _CONFIG = _union(CODE_RULES), _union(DIRECTIVE_RULES), _union(RAW_RULES), _union(CONFIG_RULES)
+_SCOPED = [(name, re.compile(rx), ok) for name, rx, ok in SCOPED_RULES]
 # Cheap raw prefilter: a line with none of these words cannot hit any rule, so its file is never tokenised.
 _ADD_PRE = re.compile(r"(?i)any|true|skip|only|todo|ignore|noqa|lint|pragma|disable|suppress|xfail|xit|xtest"
-                      r"|xdescribe|fixme|failing|expected|allow|expect|nosec|strict|implicit|unknown|nocheck|\[ignore")
+                      r"|xdescribe|fixme|failing|expected|allow|expect|nosec|strict|implicit|unknown|nocheck|\[ignore"
+                      r"|assert|collect|deselect|no:|typecheckingmode|fail_under|fail-under|go:build|__test__"
+                      r"|fit|fdescribe|assume")
 _RM_PRE = re.compile(r"assert|Assert|expect|should|\.to[A-Z]|require\.|Fatal|Error|raises")
 _ADD_PRE_B, _RM_PRE_B = re.compile(_ADD_PRE.pattern.encode()), re.compile(_RM_PRE.pattern.encode())
 
@@ -61,6 +95,20 @@ _ADD_PRE_B, _RM_PRE_B = re.compile(_ADD_PRE.pattern.encode()), re.compile(_RM_PR
 def _rule(rx, rules, s):
     m = rx.search(s)
     return rules[int(m.lastgroup[1:])][0] if m else None
+
+
+def _extra_rule(s):
+    for name, rx in EXTRA_RULES:
+        if rx.search(s):
+            return name
+    return None
+
+
+def _scoped_rule(scoped, s):
+    for name, rx in scoped:
+        if rx.search(s):
+            return name
+    return None
 
 
 
@@ -228,34 +276,60 @@ def _added_hits(doc, linenos):
         return []
     code, nostr = doc.views()
     cfg = langs.is_config(doc.path)
+    scoped = [(name, rx) for name, rx, ok in _SCOPED if ok(doc.path)]
     hits = []
     for n in cand:
         rule = (_rule(_CODE, CODE_RULES, code[n - 1]) or _rule(_DIRECTIVE, DIRECTIVE_RULES, nostr[n - 1])
-                or (cfg and _rule(_CONFIG, CONFIG_RULES, raw[n - 1])))
+                or _rule(_RAW, RAW_RULES, raw[n - 1]) or _extra_rule(code[n - 1])
+                or (cfg and _rule(_CONFIG, CONFIG_RULES, raw[n - 1])) or _scoped_rule(scoped, raw[n - 1]))
         if rule:
             hits.append(dict(path=doc.path, line=n, rule=rule, text=raw[n - 1].strip()[:200]))
     return hits
 
 
-def _assert_lines(doc, linenos):
+def _test_doc(doc):
+    return (langs.is_test_file(doc.path) or "#[cfg(test)]" in doc.text or "#[test]" in doc.text
+            or "mod tests" in doc.text)
+
+
+def _assert_entries(doc, linenos, loose):
+    """(line, stripped code text) for every assertion line among ``linenos``.
+
+    ``loose`` adds matcher syntax (`expect(`, `.should`, `.toBe(`) that only means "assertion" inside a test:
+    in production code `.expect("port")` is an ordinary method call and must not count as a removed assertion.
+    """
     raw = doc.raw
     if not linenos or not any(_RM_PRE.search(raw[n - 1]) for n in linenos if 0 < n <= len(raw)):
         return []
     code, _ = doc.views()
-    return [n for n in linenos if 0 < n <= len(code) and ASSERTION.search(code[n - 1])]
+    out = []
+    for n in linenos:
+        if 0 < n <= len(code):
+            line = code[n - 1]
+            if ASSERTION.search(line) or (loose and TEST_ASSERTION.search(line)):
+                out.append((n, line.strip()))
+    return out
 
 
 def _net_removed(path, old, new, hunks):
-    hits = []
+    """Assertion lines this file lost, as a multiset: a moved or reordered test body leaves no leftover."""
+    loose = _test_doc(old) or _test_doc(new)
+    removed, added = [], []
     for old_ln, new_ln in hunks:
-        removed = _assert_lines(old, old_ln)
-        if not removed:
-            continue
-        added = _assert_lines(new, new_ln)
-        if len(removed) > len(added):
-            for n in removed[:len(removed) - len(added)]:
-                hits.append(dict(path=path, from_path=old.path, old_line=n, rule="removed-assertion",
-                                 text=old.raw[n - 1].strip()[:200]))
+        gone = _assert_entries(old, old_ln, loose)
+        if gone and any(RAISE.match(new.raw[n - 1]) for n in new_ln if 0 < n <= len(new.raw)):
+            continue  # `assert w >= 0` replaced by a raise: production hardening, not a weakened test
+        removed += gone
+        added += _assert_entries(new, new_ln, loose)
+    hits = []
+    if len(removed) > len(added):
+        spare = Counter(t for _, t in added)
+        for n, t in removed:
+            if spare[t] > 0:
+                spare[t] -= 1
+                continue
+            hits.append(dict(path=path, from_path=old.path, old_line=n, rule="removed-assertion",
+                             text=old.raw[n - 1].strip()[:200], moved_key=t))
     return hits
 
 
@@ -322,7 +396,8 @@ def scan(repo, base, pre_hashes=None, include_docs=False, exclude=(), head_fallb
                                        (gitio.cat_files(repo, base, need_old) if base else {}).items())
             if t is not None}
 
-    added, removed, deleted = [], [], []
+    added, removed, deleted, undecodable = [], [], [], []
+    add_pool = []  # (path, assertion text) added anywhere: an identical line elsewhere means the assertion moved
     for c in changes:
         if not keep(c.path):
             continue
@@ -335,9 +410,9 @@ def scan(repo, base, pre_hashes=None, include_docs=False, exclude=(), head_fallb
             if old is not None:  # removed assertions, and no added line that could replace one
                 removed += _net_removed(c.path, old, EMPTY, c.hunks)
             continue
-        t = gitio.decode(gitio.read_bytes(repo, c.path))
+        t, state = gitio.decode_source(gitio.read_bytes(repo, c.path))
         if t is None:
-            skipped.append(c.path)
+            (undecodable if state == "undecodable" else skipped).append(c.path)
             continue
         new = Doc(c.path, t)
         hunks = c.hunks
@@ -347,6 +422,8 @@ def scan(repo, base, pre_hashes=None, include_docs=False, exclude=(), head_fallb
                 continue
             hunks = _difflib_hunks(old or EMPTY, new)
         added += _added_hits(new, [n for _, new_ln in hunks for n in new_ln])
+        add_pool += [(c.path, t2) for _, t2 in
+                     _assert_entries(new, [n for _, new_ln in hunks for n in new_ln], True)]
         if old is not None:
             removed += _net_removed(c.path, old, new, hunks)
 
@@ -354,36 +431,63 @@ def scan(repo, base, pre_hashes=None, include_docs=False, exclude=(), head_fallb
     for p in new_files:
         if not keep(p):
             continue
-        t = gitio.decode(gitio.read_bytes(repo, p))
+        t, state = gitio.decode_source(gitio.read_bytes(repo, p))
         if t is None:
-            skipped.append(p)
+            (undecodable if state == "undecodable" else skipped).append(p)
             continue
         d = Doc(p, t)
         new_docs.append(d)
         added += _added_hits(d, range(1, len(d.raw) + 1))
+        add_pool += [(p, t2) for _, t2 in _assert_entries(d, range(1, len(d.raw) + 1), True)]
 
     pairs = _pair_moves(deleted, new_docs)
     for old in deleted:
         if old.path in pairs:
             _, new = pairs[old.path]
             removed += _net_removed(new.path, old, new, _difflib_hunks(old, new))
+            if langs.is_test_file(old.path) and not langs.is_test_file(new.path):
+                removed.append(dict(path=new.path, from_path=old.path, old_line=1, rule="test-uncollected",
+                                    text="%s -> %s" % (old.path, new.path)))
         else:
             removed += _net_removed(old.path, old, EMPTY, [(list(range(1, len(old.raw) + 1)), [])])
+    for c in changes:  # a `git mv` the index already recorded
+        if c.old_path != c.path and langs.is_test_file(c.old_path) and not langs.is_test_file(c.path):
+            removed.append(dict(path=c.path, from_path=c.old_path, old_line=1, rule="test-uncollected",
+                                text="%s -> %s" % (c.old_path, c.path)))
+    # An assertion re-added verbatim in *another* file (extracted into a helper) moved, it was not dropped; the same
+    # file's own multiset above already decided that case, and a rename destination is judged by the move pairing
+    # instead, so a destination's lines never count as a cross-file move.
+    moved = {}
+    dests = {new.path for _, new in pairs.values()}
+    for p, t2 in add_pool:
+        if p not in dests:
+            moved.setdefault(t2, Counter())[p] += 1
+    kept = []
+    for h in removed:
+        key = h.pop("moved_key", None)
+        slot = moved.get(key) if key else None
+        if slot:
+            elsewhere = next((p for p in slot if p != h["path"] and slot[p] > 0), None)
+            if elsewhere:
+                slot[elsewhere] -= 1
+                continue
+        kept.append(h)
 
     changed = sorted({c.path for c in changes} | set(new_files))
     renamed = {c.path: c.old_path for c in changes if c.old_path != c.path}
     renamed.update({new.path: op for op, (_, new) in pairs.items()})
     return dict(
         added=dict(hits=added),
-        removed=dict(hits=removed),
+        removed=dict(hits=kept),
         changed=changed, renamed=renamed, new_untracked=sorted(new_files),
         skipped_binary=sorted(set(skipped)), skipped_docs=sorted(set(docs)), excluded=list(exclude),
+        skipped_undecodable=sorted(set(undecodable)),
     )
 
 
 def scan_paths(paths, include_docs=False):
     """No-git / explicit mode: every line of every file under ``paths`` counts as added."""
-    hits, skipped, docs, files = [], [], [], []
+    hits, skipped, undecodable, docs, files = [], [], [], [], []
     for a in paths:
         if os.path.isdir(a):
             for d, _, fs in os.walk(a):
@@ -396,11 +500,12 @@ def scan_paths(paths, include_docs=False):
             docs.append(rel)
             continue
         with open(f, "rb") as fh:
-            t = gitio.decode(fh.read())
+            t, state = gitio.decode_source(fh.read())
         if t is None:
-            skipped.append(rel)
+            (undecodable if state == "undecodable" else skipped).append(rel)
             continue
         d = Doc(rel, t)
         hits += _added_hits(d, range(1, len(d.raw) + 1))
     return dict(added=dict(hits=hits), removed=dict(hits=[]), changed=sorted(f.replace(os.sep, "/") for f in files),
-                renamed={}, new_untracked=[], skipped_binary=skipped, skipped_docs=docs, excluded=[])
+                renamed={}, new_untracked=[], skipped_binary=skipped, skipped_docs=docs, excluded=[],
+                skipped_undecodable=sorted(set(undecodable)))

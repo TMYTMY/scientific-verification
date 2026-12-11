@@ -49,7 +49,18 @@ for _lang, _exts in {
 _NAMES = {"makefile": "hash", "dockerfile": "hash", "cmakelists.txt": "hash", "gemfile": "hash", "rakefile": "hash"}
 
 DOC_EXT = {".md", ".markdown", ".mdx", ".rst", ".txt", ".adoc", ".asciidoc", ".org"}
-CONFIG_EXT = {".json", ".jsonc", ".json5", ".toml", ".ini", ".cfg", ".yaml", ".yml"}
+
+# Config rules must only ever see files whose whole purpose is project config: a test fixture called x.json, or a
+# data snapshot, is not a place where `"strict": false` weakens anything.
+CONFIG_NAMES = {
+    "package.json", "tsconfig.json", "jsconfig.json", "pyproject.toml", "setup.cfg", "tox.ini", "pytest.ini",
+    "mypy.ini", ".mypy.ini", "pyrightconfig.json", "ruff.toml", ".ruff.toml", ".coveragerc", "biome.json",
+    "biome.jsonc", ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yml",
+    ".eslintrc.yaml", ".babelrc", ".gitlab-ci.yml"}
+CONFIG_PREFIX = ("tsconfig.", "jsconfig.", ".eslintrc", "eslint.config.", "biome.", "ruff.")
+
+_TEST_NAME = re.compile(r"^(?:test_.*\.py|.*_test\.(?:py|go|rb|exs)|.*\.[cm]?(?:test|spec)\.[cm]?[jt]sx?)$")
+_TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs"}
 
 
 def lang_of(path):
@@ -62,8 +73,21 @@ def is_doc(path):
 
 
 def is_config(path):
-    return os.path.splitext(path.lower())[1] in CONFIG_EXT or os.path.basename(path).lower() in (
-        "setup.cfg", ".eslintrc", ".babelrc")
+    p = path.replace(os.sep, "/")
+    base = p.rsplit("/", 1)[-1].lower()
+    if base in CONFIG_NAMES or base.startswith(CONFIG_PREFIX):
+        return True
+    return "/.github/workflows/" in "/" + p and base.endswith((".yml", ".yaml"))
+
+
+def is_test_file(path):
+    """Collectable test module by name: `test_x.py`, `x_test.go`, `x.test.tsx`, or test* inside a test directory."""
+    p = path.replace(os.sep, "/")
+    parts = p.split("/")
+    base = parts[-1].lower()
+    if _TEST_NAME.match(base):
+        return True
+    return base.startswith("test") and any(d.lower() in _TEST_DIRS for d in parts[:-1])
 
 
 _NOT_NL = re.compile(r"[^\n]")
