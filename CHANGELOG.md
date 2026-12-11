@@ -2,6 +2,31 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
+## v3.9.0
+
+### Changed — written for current models: precise trigger, load-on-demand detail, stated freedom, explicit done
+
+Following the shared Anthropic / OpenAI skill-authoring guidance. No rule was removed: a ledger of every code span and
+bold span across `SKILL.md` and `references/` is identical before and after, except one textbook Gate 2 formula
+(`|f(S, P∧Q)| <= |f(S, P)|`), dropped on purpose.
+
+- **Trigger**: the frontmatter `description` went from 331 to 107 characters and leads with the condition ("Use when a
+  code or data deliverable must be proven correct before it is called done"). The task kinds it used to list now sit
+  in `When to Use`, where an index that truncates descriptions cannot cut them off.
+- **Progressive disclosure**: the self-healing round scoring (`V_t`, `V*`, `Sig_t`, rules (a)–(d)) moved verbatim to
+  the new [references/self-healing.md](./references/self-healing.md), loaded only when a round fails; the Gate 0A
+  per-task-type detail moved verbatim to `references/coding.md` / `references/data.md`, with one line per type left in
+  `SKILL.md`; the per-file tiering rules moved to `references/scoped-tiering.md`.
+- **Degrees of freedom**: a new section separates what must be followed exactly (harness snapshot/lock/check, Gate 0A
+  proof, Gate 0B edit-revert, LOCK, HITL boundary, Tier 1) from what is judgement to be stated in the Task Card (Gate 1
+  path, Gate 2 invariants, the self-healing hypothesis). Gate 2 is one line of families with one example each.
+- **Done criteria**: done means `run.py check` exits 0, or every remaining hit is listed with its reason in the Task
+  Card Evidence line; an unexplained hit means not done. The harness table, Procedure step 3 and the Task Card say the
+  same thing.
+
+`SKILL.md` 4374 → 3715 tokens (−15%), the always-loaded cost; the whole skill grows 10490 → 10655 tokens (+1.6%) because
+detail moved rather than vanished. Harness untouched: `selftest` 96/96, 0/40, 64/64.
+
 ## v3.8.0
 
 ### Fixed — an external adversarial audit of v3.7.2 (7 high, 6 medium, 4 low findings)
