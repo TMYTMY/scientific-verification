@@ -56,4 +56,33 @@ MUTANTS = [
          old="return os.path.normpath(d)", new="return os.path.normpath(os.path.dirname(d))"),
     dict(id="M20", file="run.py", why="v3.7.1: version hand-bumped as a constant, so every report lied",
          old="VERSION = _skill_version()", new='VERSION = "3.6.0"'),
+    dict(id="M30", file="checks/scanners.py", why="v3.8: a test file renamed out of collection is not reported",
+         old="            if langs.is_test_file(old.path) and not langs.is_test_file(new.path):", new="            if False:"),
+    dict(id="M31", file="checks/scanners.py", why="v3.8: per-file net removal reverted (only the first hunk is examined)",
+         old="    for old_ln, new_ln in hunks:", new="    for old_ln, new_ln in hunks[:1]:"),
+    dict(id="M32", file="checks/gitio.py", why="v3.8: PEP 263 ignored, cp950 decoded with errors='replace' and never reported",
+         old='    codec = _pep263_codec(data)\n    if codec:\n        try:\n            return data.decode(codec), "ok"\n'
+             '        except (UnicodeDecodeError, LookupError):\n            pass\n    return None, "undecodable"',
+         new='    return data.decode("utf-8", errors="replace"), "ok"'),
+    dict(id="M33", file="checks/langs.py", why="v3.8: config rules widened back to every .json/.toml/.yaml file",
+         old="    if base in CONFIG_NAMES or base.startswith(CONFIG_PREFIX):", new="    if True:"),
+    dict(id="M34", file="checks/scanners.py", why="v3.8: `.only(`/`.todo(` counted on any receiver (Django querysets)",
+         old=r'''    ("focus-or-todo", r"\b(?:it|test|describe|context|suite)\b(?:\s*\.\s*[\w$]+)*?\s*\.\s*"
+                      r"(?:only|todo|fixme|failing|skip(?:If|Unless)?)\b(?:\s*\.\s*[\w$]+)*\s*\("
+                      r"|\b(?:fit|fdescribe|fcontext)\s*\("),''',
+         new=r'''    ("focus-or-todo", r"\.(?:only|todo)\s*\("),'''),
+    dict(id="M35", file="checks/scanners.py", why="v3.8: bare `skip()` with no reason counted as a skip",
+         old=r'''r"|\b(?:pytest\.)?importorskip\s*\(|\.\s*skipTest\s*\(|(?:^|[^.\w])skip\s*\(\s*(?:['\"]|reason\s*=)"''',
+         new=r'''r"|\b(?:pytest\.)?importorskip\s*\(|\.\s*skipTest\s*\(|(?:^|[^.\w])skip\s*\(\s*(?:['\")]|reason\s*=)"'''),
+    dict(id="M36", file="checks/scanners.py", why="v3.8: any identifier containing xfail (a report field) counted as a skip",
+         old=r'''    ("xfail", r"@\s*[\w.]*(?:xfail|expectedFailure)\b|\b(?:pytest|mark|unittest|self)\s*\.\s*(?:xfail|expectedFailure)\b"
+              r"|\bxfail\s*\(|\b(?:test|it|describe)\s*\.\s*(?:failing|fixme)\b"),''',
+         new=r'''    ("xfail", r"\b(?:xfail|expectedFailure)\b|\b(?:test|it|describe)\.(?:failing|fixme)\b"),'''),
+    dict(id="M37", file="checks/scanners.py", why="v3.8: an assert replaced by a raise counted as a removed assertion",
+         old="        if gone and any(RAISE.match(new.raw[n - 1]) for n in new_ln if 0 < n <= len(new.raw)):",
+         new="        if gone and any(RAISE.match(new.raw[n - 1]) for n in new_ln if False):"),
+    dict(id="M38", file="checks/scanners.py", why="v3.8: `.expect(`/`.should` counted as assertions in production code",
+         old="    loose = _test_doc(old) or _test_doc(new)", new="    loose = True"),
+    dict(id="M39", file="checks/scanners.py", why="v3.8: assertions extracted into a new helper file read as deleted",
+         old="        slot = moved.get(key) if key else None", new="        slot = None"),
 ]

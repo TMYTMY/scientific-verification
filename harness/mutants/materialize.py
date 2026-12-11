@@ -21,8 +21,12 @@ def git(repo, *args, check=True):
 
 
 def encode(text, enc=None):
+    if isinstance(text, bytes):  # raw bytes: a fixture that is not valid UTF-8 (cp950 sources, broken files)
+        return text
     if enc == "utf-16":
         return b"\xff\xfe" + text.encode("utf-16-le")
+    if enc:
+        return text.encode(enc)
     return text.encode("utf-8")
 
 

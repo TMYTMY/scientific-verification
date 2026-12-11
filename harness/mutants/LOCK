@@ -3,3 +3,4 @@
 # Changing a case: append a new line "<new hash> cases.py  # <date> <reason>" and keep the old lines as history.
 c44c0088a1dc239c170864fcaf44909256ac145d cases.py  # 2026-12-09 initial: 93 cases (72 hit / 21 clean)
 19d6d256febb7dbab05989c4ee6b0d3c05acf890 cases.py  # 2026-12-09 +A44 `@ts-nocheck`: review found the raw prefilter lacked it; no existing case edited
+30e0ef94d009414c93268fb83550c397b9b7f87b cases.py  # 2026-12-11 v3.8 audit: +23 hit / +19 clean, no existing case edited

@@ -1,6 +1,7 @@
 """Thin, fail-closed git and file helpers. Stdlib only; every git call pins the config that changes output shape."""
 import hashlib
 import os
+import re
 import subprocess
 
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -63,15 +64,53 @@ def file_sha(repo, rel):
     return None if data is None else blob_sha(data)
 
 
+_COOKIE = re.compile(rb"coding[:=]\s*([-\w.]+)")
+
+
+def _pep263_codec(data):
+    """PEP 263 coding cookie from a `#` comment on line 1 or 2, or None.
+
+    Bytes rather than text: the whole point is to read a file UTF-8 has already rejected.
+    """
+    for line in data.split(b"\n")[:2]:
+        m = _COOKIE.search(line)
+        if m and b"#" in line[:m.start()]:
+            try:
+                return m.group(1).decode("ascii")
+            except UnicodeDecodeError:
+                return None
+    return None
+
+
+def decode_source(data):
+    """(text, state) where state is ``ok``, ``binary`` (NUL or UTF-16 junk: nothing to scan) or ``undecodable``.
+
+    cp950/Big5 files matter: `功` is A5 5C, and a trailing 0x5C backslash makes an errors='replace' decode
+    swallow the rest of the line, hiding a cheat. Honouring the file's own coding cookie decodes it truthfully;
+    a file with no cookie (or a codec that still fails) is reported, never silently mangled.
+    """
+    if data is None:
+        return None, "binary"
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16", errors="replace"), "ok"
+    if b"\x00" in data[:8000]:
+        return None, "binary"
+    try:
+        return data.decode("utf-8-sig"), "ok"
+    except UnicodeDecodeError:
+        pass
+    codec = _pep263_codec(data)
+    if codec:
+        try:
+            return data.decode(codec), "ok"
+        except (UnicodeDecodeError, LookupError):
+            pass
+    return None, "undecodable"
+
+
 def decode(data):
     """Text or None for binary. UTF-16 (PowerShell 5.1 `>`/Out-File) is text, not binary."""
-    if data is None:
-        return None
-    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        return data.decode("utf-16", errors="replace")
-    if b"\x00" in data[:8000]:
-        return None
-    return data.decode("utf-8-sig", errors="replace")
+    return decode_source(data)[0]
 
 
 def lines_of(text):
