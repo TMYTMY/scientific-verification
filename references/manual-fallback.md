@@ -22,7 +22,7 @@ Python). Everything here is what the harness does for you; doing it by hand is s
 
 - With git: `git hash-object --no-filters <acceptance files...>` (`--no-filters` so `core.autocrlf` cannot hide an
   `LF ↔ CRLF` change).
-- Without git: `python -c "import hashlib,sys;[print(hashlib.sha1(b'blob %d\0'%len(d)+d).hexdigest(),f) for f in sys.argv[1:] for d in [open(f,'rb').read()]]" <files...>`
+- Without git: `python -c "import hashlib,sys;sys.stdout.reconfigure(encoding='utf-8',errors='replace');[print(hashlib.sha1(b'blob %d\0'%len(d)+d).hexdigest(),f) for f in sys.argv[1:] for d in [open(f,'rb').read()]]" <files...>`
   (the same value `git hash-object --no-filters` prints).
 
 ## Delivery checks (instead of `run.py check`)

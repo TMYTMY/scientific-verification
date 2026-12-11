@@ -29,7 +29,7 @@ Compute every key number via **two independent paths** (e.g. summary vs line-ite
 
 - **Sum conservation**: `total = sum(retained parts) + explicitly counted excluded items` (never dismiss uncounted).
 - **Time continuity**: target day vs yesterday/WoW lies in past-4-week same-weekday range; any jump requires decomposition data, not guesses.
-- **Minimum observation window**: `>= 7` consecutive days (`>= 2` full seasonal cycles; `>= 2` months monthly; 7–12d convention) + day-by-day series (a total hides empty stretches compensated by other days); inspect series to separate 1-day incidents from persistent bias.
+- **Minimum observation window**: `>= 7` consecutive days (one weekly cycle; `>= 14` days when a claim rests on weekly seasonality; `>= 28` days for the past-4-week same-weekday check; `>= 2` months monthly; 7–12d convention) + day-by-day series (a total hides empty stretches compensated by other days); inspect series to separate 1-day incidents from persistent bias.
 - **Historical partitions unchanged**: partitions before effective date match `baseline.json` with `diff = 0`.
 - **Monotonic shrinking**: each added `AND` filter only reduces or keeps row count.
 - **Permutation/association invariance**: reordering equivalent `JOIN`s / `UNION ALL`s leaves aggregates unchanged.
@@ -37,7 +37,7 @@ Compute every key number via **two independent paths** (e.g. summary vs line-ite
 ## Gate 3: hermetic data replay
 
 - **Kill floating time**: hard-code concrete `record_date`/partition values; `CURRENT_DATE`, `NOW()`, `"yesterday"` forbidden.
-- **Freeze inputs & params**: record `--input-snapshot` path+hash, `--baseline` path+hash, base-table partition version/snapshot ID; put params in JSON/YAML config; replay takes 0 interactive args and executes query/DAG live against `--input-snapshot`.
+- **Freeze inputs & params**: record `--input-snapshot` path+hash, `--baseline` path+hash, base-table partition version/snapshot ID; put params in JSON/YAML config; replay takes 0 interactive args (fixed paths/flags are fine) and executes query/DAG live against `--input-snapshot`.
 - **Template sedimentation**: store newly approved metric definitions per [SKILL.md](../SKILL.md) Step 2 Axis 2.
 
 ## The six data traps checklist (every item on Tier 1/2; write "N/A + reason" when not applicable)
