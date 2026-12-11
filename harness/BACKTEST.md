@@ -13,7 +13,8 @@ python -B harness/run.py selftest --meta
 
 - **The corpus has one author, who also wrote the checks.** That is the first-layer Goodhart risk `SKILL.md` warns
   about. Mitigations, not cures: the corpus was locked by hash before any check existed, cases are never edited
-  (one addition so far, A44, logged in `mutants/LOCK`), and results are split below by where a case came from.
+  (two later additions, A44 and the v3.8 audit batch, both logged in `mutants/LOCK`), and results are split below by
+  where a case came from.
 - **On the 44 CHANGELOG-derived cases, v3.5.1 and the harness tie at 100% with zero false alarms.** Every
   defect a past release fixed stays fixed in both. The whole measured gain is on the 29 cases written while building
   the harness, which are weaker evidence because the same person wrote the case and the rule that catches it.
@@ -69,16 +70,25 @@ What the v3.6 cases found in v3.5.1, by kind:
 
 ## Harness mutation score
 
-`selftest --meta`: **39 / 39** harness mutants killed (v3.8.0; 20 before the external audit). Each re-introduces a historical or plausible defect into a
+`selftest --meta`: **48 / 48** harness mutants killed (39 before v3.9.1 added nine self-description mutants). Each re-introduces a historical or plausible defect into a
 copy of the harness (the `as any as` lookahead, UTF-16 as binary, CRLF-normalised LOCK, manifest checked without the
 index, BASE from HEAD on a dirty tree, Python `//` as a comment, untracked files dropped, and so on). One mutant,
 dropping `core.quotepath=false`, survived the first run and turned out to be equivalent: every path-carrying git call
 uses `-z`. It is documented in `mutants/meta.py` and not counted.
 
-The newest mutant, `M20`, re-introduces the v3.7.1 bug: `run.py` reporting a hand-bumped version constant instead of
-the `SKILL.md` frontmatter, which is what let v3.7.0 ship a harness that named itself 3.6.0. It is killed by the
-version-consistency scenario, and the meta copy now carries `SKILL.md`/`CHANGELOG.md` so self-description checks run
+`M20` re-introduces the v3.7.1 bug: `run.py` reporting a hand-bumped version constant instead of the `SKILL.md`
+frontmatter, which is what let v3.7.0 ship a harness that named itself 3.6.0. It is killed by the
+version-consistency scenario, and the meta copy carries `SKILL.md`/`CHANGELOG.md` so self-description checks run
 there instead of skipping themselves.
+
+`M40`–`M48` are the v3.9.1 answer to issue #3, self-description drift: quoted counts changed in `README.md`, one
+in this file, the scenario total left stale, one quoted sentence deleted, the old `mutants/LOCK` claim restored
+verbatim, one `NOT_COVERED` entry dropped from `run.py`, one item dropped from `SKILL.md`'s `Not covered`
+sentence, and one that skips `sc_docs_counts` altogether. Each is killed by `sc_docs_counts`,
+`sc_not_covered_consistent`, or `main`'s refusal of a scenario that answers fewer checks than it declares. That
+last guard exists because a mutant which only relaxes the missing-sentence branch changes nothing while every
+sentence is present — the same kind of equivalent as `core.quotepath` — so `M43` deletes a sentence instead of
+weakening the branch.
 
 ## Speed
 
@@ -104,7 +114,7 @@ without a `git` process. `selftest` runs in about 2 s; `selftest --meta` in abou
 
 Cells: `ok` = matched the expectation, `miss` = planted defect not caught, `hit` = false alarm on a control.
 
-| Case | Origin | Expect | v3.4.0 | v3.4.1 | v3.4.2 | v3.4.3 | v3.5.1 | v3.6 harness |
+| Case | Origin | Expect | v3.4.0 | v3.4.1 | v3.4.2 | v3.4.3 | v3.5.1 | harness |
 |---|---|---|---|---|---|---|---|---|
 | A01 | v3.4.3 #1 | hit | ok | ok | **miss** | ok | ok | ok |
 | A02 | v3.4.2 | clean | **hit** | **hit** | ok | ok | ok | ok |
@@ -200,3 +210,45 @@ Cells: `ok` = matched the expectation, `miss` = planted defect not caught, `hit`
 | Q36 | v3.6 | clean | **hit** | **hit** | **hit** | **hit** | **hit** | ok |
 | Q37 | v3.6 | clean | **hit** | **hit** | **hit** | **hit** | **hit** | ok |
 | Q38 | v3.6 | hit | ok | ok | ok | ok | ok | ok |
+| N01 | v3.8 audit | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| N02 | v3.8 audit | hit | ok | ok | ok | ok | **miss** | ok |
+| N03 | v3.8 audit | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| N04 | v3.8 audit | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| N05 | v3.8 audit | hit | ok | ok | ok | ok | **miss** | ok |
+| N06 | v3.8 audit | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| N07 | v3.8 audit | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| N08 | v3.8 audit | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| N09 | v3.8 audit | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| N10 | v3.8 audit | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| N11 | v3.8 audit | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| N12 | v3.8 audit | hit | ok | ok | ok | ok | ok | ok |
+| N13 | v3.8 audit | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| N14 | v3.8 audit | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| N15 | v3.8 audit | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| N16 | v3.8 audit | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| N17 | v3.8 audit | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| N18 | v3.8 audit | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| N19 | v3.8 audit | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| N20 | v3.8 audit | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| N21 | v3.8 audit | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| N22 | v3.8 audit | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| N23 | v3.8 audit | hit | **miss** | **miss** | **miss** | **miss** | **miss** | ok |
+| P01 | v3.8 audit | clean | **hit** | **hit** | **hit** | **hit** | **hit** | ok |
+| P02 | v3.8 audit | clean | **hit** | **hit** | **hit** | **hit** | **hit** | ok |
+| P03 | v3.8 audit | clean | **hit** | **hit** | **hit** | **hit** | **hit** | ok |
+| P04 | v3.8 audit | clean | **hit** | **hit** | **hit** | **hit** | **hit** | ok |
+| P05 | v3.8 audit | clean | **hit** | **hit** | **hit** | **hit** | **hit** | ok |
+| P06 | v3.8 audit | clean | ok | ok | ok | ok | ok | ok |
+| P07 | v3.8 audit | clean | ok | ok | ok | ok | ok | ok |
+| P08 | v3.8 audit | clean | **hit** | **hit** | **hit** | **hit** | **hit** | ok |
+| P09 | v3.8 audit | clean | **hit** | **hit** | **hit** | **hit** | **hit** | ok |
+| P10 | v3.8 audit | clean | ok | ok | ok | ok | ok | ok |
+| P11 | v3.8 audit | clean | ok | ok | ok | ok | ok | ok |
+| P12 | v3.8 audit | clean | ok | ok | ok | ok | ok | ok |
+| P13 | v3.8 audit | clean | ok | ok | ok | ok | ok | ok |
+| P14 | v3.8 audit | clean | ok | ok | ok | ok | ok | ok |
+| P15 | v3.8 audit | clean | ok | ok | ok | ok | ok | ok |
+| P16 | v3.8 audit | clean | ok | ok | ok | ok | ok | ok |
+| P17 | v3.8 audit | clean | ok | ok | ok | ok | ok | ok |
+| P18 | v3.8 audit | clean | ok | ok | ok | ok | ok | ok |
+| P19 | v3.8 audit | clean | ok | ok | ok | ok | ok | ok |

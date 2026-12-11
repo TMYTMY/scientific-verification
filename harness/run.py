@@ -39,14 +39,22 @@ def _skill_version(default="unversioned"):
 
 
 VERSION = _skill_version()
-NOT_COVERED = [
-    "Gate 1: whether the two paths are truly independent (common-source bias)",
-    "Gate 2: which invariants are the right ones",
-    "Gate 0B: choosing and applying the mutation (manual; see SKILL.md)",
-    "scoped tiering: dependency walk and doubt escalation",
-    "metric definitions, non-decidable claims and every HITL decision",
-    "scan rules are regex heuristics over tokenised lines, not a parser: every hit needs a reason, every miss is possible",
+NOT_COVERED_ITEMS = [  # (keys, text): the text is what every report prints; the keys are what the docs must name
+    (("Gate 1",),
+     "Gate 1: whether the two paths are truly independent (common-source bias)"),
+    (("Gate 2",),
+     "Gate 2: which invariants are the right ones"),
+    (("Gate 0B",),
+     "Gate 0B: choosing and applying the mutation (manual; see SKILL.md)"),
+    (("dependency walk",),
+     "scoped tiering: dependency walk and doubt escalation"),
+    (("metric definitions", "HITL"),
+     "metric definitions, non-decidable claims and every HITL decision"),
+    (("regex heuristics",),
+     "scan rules are regex heuristics over tokenised lines, not a parser: every hit needs a reason, every miss "
+     "is possible"),
 ]
+NOT_COVERED = [text for _, text in NOT_COVERED_ITEMS]
 
 
 def _ms(t0):

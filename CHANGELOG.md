@@ -2,6 +2,25 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
+## v3.9.1
+
+### Fixed — the harness's claims about itself are now checked (issue #3)
+
+Counts quoted in `harness/README.md` and `harness/BACKTEST.md` were typed by hand and drifted: v3.8.0 grew the corpus
+by 42 cases while `BACKTEST.md` still said "one addition so far", and `selftest` stayed green.
+
+- `sc_docs_counts` recomputes every current count the docs quote (cases, planted, controls, the per-origin split,
+  scenario total, mutant score, the audit batch, `mutants/LOCK` additions, and this section's own `selftest` line)
+  and fails on any mismatch or on a quoted sentence that has gone missing. Historical numbers are not checked.
+- `sc_not_covered_consistent` pins the user-facing `NOT_COVERED` list to `SKILL.md`'s **Not covered** sentence and
+  `README.md`'s "What it does not decide": each entry has a short key that both must name. `SKILL.md` now also names
+  regex heuristics, which the report always printed. The report text and `--json` `not_covered` field are byte-identical.
+- `BACKTEST.md`: the per-case table is regenerated from `backtest.py` (94 → 136 rows; the v3.8 audit cases were
+  missing), and the README origin split, which added up to 115 of 136, is restated as planted / controls per origin.
+- Nine meta mutants (`M40`–`M48`), one per drift kind, all killed.
+
+`selftest` 96/96, 0/40, 90/90 scenarios; `selftest --meta`: 48/48.
+
 ## v3.9.0
 
 ### Changed — written for current models: precise trigger, load-on-demand detail, stated freedom, explicit done

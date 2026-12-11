@@ -47,21 +47,25 @@ PEP 263 coding cookie is listed under `skipped_undecodable` instead of being dec
 ## What it does not decide
 
 Gate 1 path independence, Gate 2 invariant choice, choosing and applying the Gate 0B mutation, the scoped-tiering
-dependency walk and doubt escalation, metric definitions, and every HITL decision. The scans are regex rules over
-language-tokenised lines, not a parser: a hit needs a reason, a miss is always possible. Every `check` report carries
-this list in `not_covered`.
+dependency walk and doubt escalation, metric definitions, and every HITL decision. The scans are regex heuristics
+over language-tokenised lines, not a parser: a hit needs a reason, a miss is always possible. Every `check` report
+carries this list in `not_covered`.
 
 ## How the harness is held to account
 
-- [mutants/cases.py](./mutants/cases.py): 136 frozen cases, 96 planted defects and 40 clean controls; 44 come from
-  defects listed in `CHANGELOG.md`, 29 were written while building this harness, 42 come from the v3.8 external
-  audit. Locked by hash in
+- [mutants/cases.py](./mutants/cases.py): 136 frozen cases, 96 planted defects and 40 clean controls. By origin
+  (planted / controls): 44 / 12 from defects listed in `CHANGELOG.md`, 29 / 9 written while building this harness,
+  23 / 19 from the v3.8 external audit. Locked by hash in
   [mutants/LOCK](./mutants/LOCK) *before* any check was written; `selftest` refuses to score a corpus that does not
   match. A new real escape becomes a new case plus a new LOCK line with a reason; old cases are never edited.
-- `selftest`: builds the corpus into a throwaway repo, runs the scans, then 64 end-to-end scenarios (LOCK with
+- `selftest`: builds the corpus into a throwaway repo, runs the scans, then 90 end-to-end scenarios (LOCK with
   `autocrlf`, dirty worktree and stash `BASE`, unborn `HEAD`, manifest HEAD-vs-BASE, staged/untracked/TODO manifests,
   CLI exit codes, the full snapshot → lock → check loop, and one per v3.8 audit hole). About 5 s.
 - `selftest --meta`: applies each mutant in [mutants/meta.py](./mutants/meta.py) to a copy of the harness and requires
-  the selftest to fail. 39/39 killed; one equivalent mutant is documented there and not counted.
+  the selftest to fail. 48/48 killed; one equivalent mutant is documented there and not counted.
+- `selftest` also holds this page and [BACKTEST.md](./BACKTEST.md) to account: `sc_docs_counts` recomputes every count
+  quoted above from the corpus, the mutant list and the scenario list, and `sc_not_covered_consistent` requires the
+  `not_covered` list, the `SKILL.md` `Not covered` sentence and the section above to name the same gaps. A doc claim
+  that drifts, or that is deleted, turns the selftest red.
 - [backtest.py](./backtest.py) runs every published version of the old one-liner scans over the same corpus;
   [bench.py](./bench.py) times old vs new on a seeded synthetic repo. Results: [BACKTEST.md](./BACKTEST.md).

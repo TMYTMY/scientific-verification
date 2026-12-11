@@ -6,6 +6,7 @@ Two numbers come out, and both are only as good as the corpus:
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -505,10 +506,157 @@ def sc_version_consistency():
              (not newest) or newest == fm)]
 
 
+# ------------------------------------------------------------------------------------------------ self-description
+def _flatten(text):
+    """Docs wrap at ~118 columns; every quote is matched against one whitespace-normalised line."""
+    return re.sub(r"\s+", " ", text)
+
+
+def _read(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def _newest_changelog_section():
+    chlog = os.path.join(os.path.dirname(HERE), "CHANGELOG.md")
+    if not os.path.exists(chlog):
+        return ""
+    m = re.search(r"(?ms)^## v[^\n]*\n(.*?)(?=^## |\Z)", _read(chlog))
+    return _flatten(m.group(1)) if m else ""
+
+
+def sc_docs_counts(prior_checks=0):
+    """Every count the docs quote about this harness is recomputed from code, never trusted.
+
+    Issue #3: v3.8.0 grew the corpus by 42 cases while BACKTEST.md still said "one addition so far" and the
+    selftest stayed green. Each quoted sentence below is one check; a sentence that cannot be found at all is
+    a failure, so deleting a claim is not a way to pass. Historical numbers are deliberately not matched: the
+    v3.4.x / v3.5.1 rows, the "73 / 96 caught and 8 / 40" v3.7.2 comparison and CHANGELOG sections older than
+    the newest one describe past releases and must keep their past values.
+
+    `prior_checks` is the number of checks the rest of the run produced; this scenario runs last (see main)
+    because the docs also quote the scenario total, which is only known once everything else has answered.
+    """
+    import cases as corpus
+    import meta
+    total = len(corpus.CASES)
+    planted = sum(1 for c in corpus.CASES if c["expect"] == "hit")
+    controls = sum(1 for c in corpus.CASES if c["expect"] == "clean")
+    audit = [c for c in corpus.CASES if c["origin"] == "v3.8 audit"]
+    audit_hit = str(sum(1 for c in audit if c["expect"] == "hit"))
+    audit_clean = str(sum(1 for c in audit if c["expect"] == "clean"))
+    meta_total = str(len(meta.MUTANTS))
+    lock_lines = [l for l in _read(os.path.join(HERE, "mutants", "LOCK")).splitlines()
+                  if l.strip() and not l.startswith("#")]
+    words = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five"}
+    lock_additions = words.get(len(lock_lines) - 1, str(len(lock_lines) - 1))
+
+    docs = {"README.md": _flatten(_read(os.path.join(HERE, "README.md"))),
+            "BACKTEST.md": _flatten(_read(os.path.join(HERE, "BACKTEST.md")))}
+    checks = []
+
+    def quote(doc, what, pattern, want):
+        m = re.search(pattern, docs[doc])
+        if not m:
+            checks.append(("%s quotes %s: sentence not found" % (doc, what), False))
+            return
+        got = tuple(m.groups())
+        checks.append(("%s quotes %s (%s; recomputed %s)" % (doc, what, "/".join(got), "/".join(want)),
+                       got == tuple(want)))
+
+    quote("README.md", "frozen cases / planted defects / clean controls",
+          r"(\d+) frozen cases, (\d+) planted defects and (\d+) clean controls",
+          (str(total), str(planted), str(controls)))
+    def split(origin_is):
+        return [sum(1 for c in corpus.CASES if origin_is(c["origin"]) and c["expect"] == e) for e in ("hit", "clean")]
+    by_origin = (split(lambda o: o not in ("v3.6", "v3.8 audit")) + split(lambda o: o == "v3.6")
+                 + split(lambda o: o == "v3.8 audit"))
+    quote("README.md", "planted / controls by origin (CHANGELOG, self-authored, v3.8 audit)",
+          r"(\d+) / (\d+) from defects listed in `CHANGELOG\.md`, (\d+) / (\d+) written while building this "
+          r"harness, (\d+) / (\d+) from the v3\.8 external audit", tuple(str(n) for n in by_origin))
+    quote("README.md", "meta mutant score",
+          r"(\d+)/(\d+) killed", (meta_total, meta_total))
+    quote("BACKTEST.md", "harness detection row of the 'all' block",
+          r"harness \| all \| (\d+) / (\d+) \(\d+%\) \| (\d+) / (\d+) \|",
+          (str(planted), str(planted), "0", str(controls)))
+    quote("BACKTEST.md", "selftest --meta mutation score",
+          r"selftest --meta`?: \*\*(\d+) / (\d+)\*\*", (meta_total, meta_total))
+    quote("BACKTEST.md", "v3.8 audit split (cases / planted / controls)",
+          r"added (\d+) cases from an external adversarial audit\*\* "
+          r"\((\d+) planted defects, (\d+) clean controls\)",
+          (str(len(audit)), audit_hit, audit_clean))
+    quote("BACKTEST.md", "mutants/LOCK additions after the first line",
+          r"\((\w+) later additions?, A44[^)]*mutants/LOCK", (lock_additions,))
+
+    # The newest CHANGELOG section is the one a release is described in; older sections are history.
+    chlog = _newest_changelog_section()
+    m_meta = re.search(r"selftest --meta`?\s*:\s*\*{0,2}(\d+)\s*/\s*(\d+)", chlog)
+    if m_meta:
+        got = m_meta.groups()
+        checks.append(("CHANGELOG.md newest section quotes `selftest --meta` (%s; recomputed %s)"
+                       % ("/".join(got), meta_total), got == (meta_total, meta_total)))
+    m_scen = re.search(r"selftest`?\s*:?\s*(\d+)\s*/\s*(\d+),\s*(\d+)\s*/\s*(\d+),\s*(\d+)\s*/\s*(\d+)\s*scenarios",
+                       chlog)
+    # +1 for the README scenario total below, +1 more if the CHANGELOG quotes it too.
+    total_scen = str(prior_checks + len(checks) + 1 + (1 if m_scen else 0))
+    if os.path.exists(os.path.join(os.path.dirname(HERE), "SKILL.md")):
+        quote("README.md", "end-to-end scenario total",
+              r"then (\d+) end-to-end scenarios", (total_scen,))
+    else:  # a standalone harness copy: sc_not_covered_consistent skips, so this run's total is not the
+        checks.append(("scenario total not checked: no SKILL.md beside the harness", True))  # documented one
+    if m_scen:
+        want = (str(planted), str(planted), "0", str(controls), total_scen, total_scen)
+        got = m_scen.groups()
+        checks.append(("CHANGELOG.md newest section quotes `selftest` (%s; recomputed %s)"
+                       % ("/".join(got), "/".join(want)), got == want))
+    # main() refuses a truncated answer from this scenario, so an early `return` cannot hide a drift.
+    sc_docs_counts.checks = len(checks)
+    return checks
+
+
+def sc_not_covered_consistent():
+    """What the harness says it does not decide must be one list, named the same way in three places.
+
+    `run.py`'s NOT_COVERED is the user-facing safety statement, printed by every `check` and carried in the
+    JSON `not_covered` field; SKILL.md repeats it as the one-line `**Not covered**:` sentence and
+    harness/README.md as the `## What it does not decide` section. Each entry carries a stable short key; a key
+    missing from either doc is a failure, and so is a Gate named by SKILL.md that the code does not carry.
+    """
+    import run as run_mod
+    items = run_mod.NOT_COVERED_ITEMS
+    keys = [k for ks, _ in items for k in ks]
+    skill_md = os.path.join(os.path.dirname(HERE), "SKILL.md")
+    if not os.path.exists(skill_md):
+        return [("not-covered check skipped: no SKILL.md beside the harness", True)]
+    m = re.search(r"\*\*Not covered\*\*: (.*?)\.\s", _flatten(_read(skill_md)))
+    raw = m.group(1) if m else ""
+    sentence = raw.lower()
+    out = [("SKILL.md's 'Not covered' sentence names %r" % key, key.lower() in sentence) for key in keys]
+    named = sorted(set(re.findall(r"Gate \d+[A-Z]?\b", raw)))
+    unknown = [g for g in named if g not in keys]
+    out.append(("SKILL.md's sentence names no Gate the report's list lacks%s"
+                % (": " + ", ".join(unknown) if unknown else ""), not unknown))
+    # The other direction: a clause SKILL.md names that no NOT_COVERED entry carries was dropped from the
+    # report's safety statement while the doc kept promising it.
+    clauses = [c.strip() for c in sentence.split(",") if c.strip()]
+    orphan = [c for c in clauses if not any(k.lower() in c for k in keys)]
+    out.append(("SKILL.md's sentence lists nothing the report's `not_covered` lacks%s"
+                % (": " + "; ".join(orphan) if orphan else ""), not orphan))
+    sec = ""
+    readme_p = os.path.join(HERE, "README.md")
+    if os.path.exists(readme_p):
+        m2 = re.search(r"(?s)## What it does not decide\n(.*?)(?:\n## |\Z)", _read(readme_p))
+        sec = _flatten(m2.group(1)).lower() if m2 else ""
+    out.extend(("harness/README.md's 'What it does not decide' section names %r" % key, key.lower() in sec)
+               for key in keys)
+    return out
+
+
 SCENARIOS = [sc_lock_and_crlf, sc_dirty_worktree, sc_manifest, sc_unborn_and_cli, sc_cli_flow,
              sc_resnapshot_keeps_lock, sc_stash_revert_caught, sc_stash_failed_falls_back_to_head,
              sc_manifest_self_approval, sc_template_added_in_task, sc_base_override, sc_conftest_autolock,
-             sc_rebase_pre, sc_json_ascii, sc_version_consistency] + MANIFEST_ABSENT
+             sc_rebase_pre, sc_json_ascii, sc_version_consistency, sc_not_covered_consistent,
+             sc_docs_counts] + MANIFEST_ABSENT
 
 
 # ------------------------------------------------------------------------------------------------ meta mutation
@@ -556,10 +704,18 @@ def main(json_out=False, meta=False):
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=8) as ex:  # git process spawn dominates; scenarios are independent
         fut_cases = ex.submit(run_cases, corpus.CASES)
-        fut_scen = [(fn, ex.submit(fn)) for fn in SCENARIOS]
+        fut_scen = [(fn, ex.submit(fn)) for fn in SCENARIOS if fn is not sc_docs_counts]
         case_res = fut_cases.result()
         t_cases = time.perf_counter()
         scen = [(fn.__name__, label, passed) for fn, fu in fut_scen for label, passed in fu.result()]
+    # sc_docs_counts also checks the scenario total the report prints, so it runs after the pool and its
+    # checks join the same list. A scenario that answers fewer checks than it declares is itself a failure:
+    # an early `return` there would otherwise hide a doc drift instead of reporting it.
+    docs = sc_docs_counts(len(scen))
+    want = getattr(sc_docs_counts, "checks", None)
+    if want != len(docs):
+        docs = list(docs) + [("sc_docs_counts answered %s of %s doc checks" % (len(docs), want), False)]
+    scen.extend((sc_docs_counts.__name__, label, passed) for label, passed in docs)
     t_scen = time.perf_counter()
 
     hit_cases = [c for c, _ in case_res if c["expect"] == "hit"]

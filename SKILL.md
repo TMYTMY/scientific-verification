@@ -1,7 +1,7 @@
 ---
 name: scientific-verification
 description: "Use when a code or data deliverable must be proven correct before it is called done: falsify, lock, replay."
-version: 3.9.0
+version: 3.9.1
 author: "TMYTMY"
 license: MIT
 platforms: [linux, macos, windows]
@@ -11,7 +11,7 @@ metadata:
     category: productivity
 ---
 
-# Scientific Verification Gate v3.9.0
+# Scientific Verification Gate v3.9.1
 
 Prove code, data, and reports correct via falsifiable experiments, invariants, and determinism. Four pillars: **falsify first, orthogonal redundancy, invariants, hermetic replay**. Shared rules here; machine-decidable checks in [harness/](./harness/README.md) (run, never re-type).
 
@@ -25,7 +25,7 @@ Prove code, data, and reports correct via falsifiable experiments, invariants, a
 | After Gate 0A pre-lock proof | `python <skill>/harness/run.py lock <acceptance files...>` | `LOCK` digest for Task Card; auto-adds `conftest.py` / runner config |
 | Before delivery & after each self-heal round | `python <skill>/harness/run.py check` | `LOCK` (missing = fail unless `--tier3`), `PRE_HASHES`, blast radius, anti-cheat scans, manifest/templates; `--base` must equal snapshot `BASE` |
 
-Exit `0` = pass, `1` = fail, `2` = usage/env error (`--json` for JSON). Done means `run.py check` exits `0`, or every remaining hit is listed one by one with its reason in the Task Card Evidence line; unexplained = not done. **Not covered**: Gate 1 path independence, Gate 2 invariant choice, Gate 0B mutation, dependency walk, metric definitions, HITL decisions. Benchmarks: [BACKTEST.md](./harness/BACKTEST.md). Without the harness, follow [references/manual-fallback.md](./references/manual-fallback.md) and write `"anti-cheat scans not run"` in the report.
+Exit `0` = pass, `1` = fail, `2` = usage/env error (`--json` for JSON). Done means `run.py check` exits `0`, or every remaining hit is listed one by one with its reason in the Task Card Evidence line; unexplained = not done. **Not covered**: Gate 1 path independence, Gate 2 invariant choice, Gate 0B mutation, dependency walk, metric definitions, HITL decisions, regex heuristics. Benchmarks: [BACKTEST.md](./harness/BACKTEST.md). Without the harness, follow [references/manual-fallback.md](./references/manual-fallback.md) and write `"anti-cheat scans not run"` in the report.
 
 ## Load routing (read this first)
 
