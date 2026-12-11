@@ -68,15 +68,20 @@ def _die(msg):
 
 def cmd_snapshot(args):
     root, is_git = _root(args)
-    st = lock.snapshot(root, is_git)
+    try:
+        st = lock.rebase_pre(root, is_git) if args.rebase_pre else lock.snapshot(root, is_git, force=args.force)
+    except (lock.StateExists, lock.NoState) as e:
+        return _die(str(e))
     st["manifest"] = manifest.snapshot_view(root, is_git)
     lock.save(root, st)
-    out = dict(base=st["base"] or "N/A", base_kind=st.get("base_kind", "N/A"), pre_status=len(st["pre_status"]),
-               pre_hashes=len(st["pre_hashes"]), scratch_excluded=st["excluded"],
-               manifest=st["manifest"]["state"], state_file=lock.STATE_REL)
-    _emit(args, out, "BASE=%s (%s) | PRE_STATUS=%d (PRE_HASHES %d) | scratch excluded=%s | manifest=%s"
-          % (out["base"][:12], out["base_kind"], out["pre_status"], out["pre_hashes"], out["scratch_excluded"],
-             out["manifest"]))
+    base = st["base"] or "N/A"
+    out = dict(base=base, base_kind=st.get("base_kind", "N/A"), pre_status=len(st["pre_status"]),
+               pre_hashes=len(st["pre_hashes"]), pre_dirty=len(st.get("pre_dirty") or {}),
+               scratch_excluded=st["excluded"], manifest=st["manifest"]["state"], state_file=lock.STATE_REL,
+               relock=st.get("lock_history") or [], pre_history=st.get("pre_history") or [])
+    _emit(args, out, "BASE=%s (%s) | PRE_STATUS=%d (PRE_HASHES %d, PRE_DIRTY %d) | scratch excluded=%s | manifest=%s"
+          % (base[:12], out["base_kind"], out["pre_status"], out["pre_hashes"], out["pre_dirty"],
+             out["scratch_excluded"], out["manifest"]))
     return 0
 
 
@@ -86,11 +91,15 @@ def cmd_lock(args):
     if st is None:
         return _die("no snapshot: run `snapshot` first (Gate 0A step 1 comes before the lock)")
     files = [os.path.relpath(os.path.abspath(f), root) for f in args.files]
-    dig, missing = lock.lock(root, st, files)
+    auto = [] if args.no_auto else lock.auto_lock_paths(root, files)
+    missing = [p for p in files if not os.path.isfile(os.path.join(root, p))]
     if missing:
         return _die("path not found: %s" % ", ".join(missing))
-    _emit(args, dict(lock=dig, files=st["lock"]), "LOCK=%s over %d file(s): %s" % (
-        dig, len(st["lock"]), ", ".join("%s %s" % (v[:12], k) for k, v in sorted(st["lock"].items()))))
+    dig, _ = lock.lock(root, st, files + auto)
+    _emit(args, dict(lock=dig, files=st["lock"], auto_locked=auto),
+          "LOCK=%s over %d file(s): %s%s" % (dig, len(st["lock"]),
+                                             ", ".join("%s %s" % (v[:12], k) for k, v in sorted(st["lock"].items())),
+                                             " | auto-locked: %s" % ", ".join(auto) if auto else ""))
     return 0
 
 
@@ -101,10 +110,11 @@ def cmd_check(args):
     checks = {}
 
     t0 = time.perf_counter()
-    checks["lock"] = lock.verify_lock(root, st)
+    checks["lock"] = lock.verify_lock(root, st, tier3=args.tier3)
     checks["lock"]["ms"] = _ms(t0)
 
     t0 = time.perf_counter()
+    head_fallback = bool(st and st.get("base_kind") == lock.HEAD_FALLBACK)
     if args.paths:
         missing = [p for p in args.paths if not os.path.exists(p)]
         if missing:
@@ -113,12 +123,14 @@ def cmd_check(args):
     elif is_git:
         if args.base:
             base, pre = args.base, {}
+            checks["base"] = _verify_base(root, st, args.base)
         elif st is not None:
             base, pre = st.get("base"), st.get("pre_hashes") or {}
         else:
             return _die("no snapshot and no --base: run `snapshot` before starting, or pass --base <rev>")
         try:
-            res = scanners.scan(root, base, pre_hashes=pre, include_docs=args.include_docs, exclude=args.exclude)
+            res = scanners.scan(root, base, pre_hashes=pre, include_docs=args.include_docs, exclude=args.exclude,
+                                head_fallback=head_fallback)
         except gitio.GitError as e:
             return _die(str(e))
     else:
@@ -143,13 +155,29 @@ def cmd_check(args):
 
     failed = [k for k, v in checks.items() if v["status"] == "fail"]
     report = dict(harness=VERSION, repo=root, base=(args.base or (st or {}).get("base") or "N/A"),
+                  base_source="cli" if args.base else "snapshot" if st is not None else "none",
                   verdict="fail" if failed else "pass", failed=failed, checks=checks, not_covered=NOT_COVERED,
                   ms=_ms(t_all))
     if args.json:
-        print(json.dumps(report, ensure_ascii=False, indent=1))
+        print(json.dumps(report, ensure_ascii=True, indent=1))
     else:
         _human(report)
     return 1 if failed else 0
+
+
+def _verify_base(root, st, base):
+    """--base must not let the agent choose its own baseline: it has to equal the snapshot BASE."""
+    snap = (st or {}).get("base")
+    if st is None:
+        return dict(status="pass", reason="no snapshot: --base %s allowed (base_source=cli)" % base)
+    r = gitio.git(root, "rev-parse", "--verify", "-q", base + "^{commit}", ok=(0, 1))
+    resolved = r.stdout.decode().strip() if r.returncode == 0 else None
+    if resolved is None:
+        return dict(status="fail", reason="override --base %s does not resolve to a commit" % base)
+    if resolved != snap:
+        return dict(status="fail", reason="override --base %s differs from snapshot BASE %s"
+                    % (base, (snap or "N/A")[:12]))
+    return dict(status="pass", reason="--base %s matches snapshot BASE %s" % (base, resolved[:12]))
 
 
 def _human(r):
@@ -165,7 +193,14 @@ def _human(r):
                                     "%d new/modified untracked" % (wt["checked"], (wt["base"] or "N/A")[:12],
                                                                    len(wt["changed"]), len(wt["new_untracked"]))))
     for v in wt.get("violations", []):
-        print("     %s was %s now %s" % (v["path"], v["before"], v["now"]))
+        kind = " (%s)" % v["kind"] if v.get("kind") else ""
+        print("     %s was %s now %s%s" % (v["path"], v["before"], v["now"], kind))
+    for h in wt.get("pre_history") or []:
+        print("     pre_history re-recorded pre %s -> %s at %s (%d path(s) changed)"
+              % ((h.get("old_base") or "N/A")[:12], (h.get("new_base") or "N/A")[:12], h.get("at"),
+                 len(h.get("changed_paths") or [])))
+    if "base" in c:
+        print("%s base          %s" % (tag(c["base"]["status"]), c["base"].get("reason")))
     sa = c["scan_added"]
     print("%s scan_added    %d hit(s)%s" % (tag(sa["status"]), len(sa["hits"]),
                                             ", docs skipped: %d" % len(sa["skipped_docs"]) if sa["skipped_docs"] else ""))
@@ -184,7 +219,7 @@ def _human(r):
 
 
 def _emit(args, obj, line):
-    print(json.dumps(obj, ensure_ascii=False, indent=1) if getattr(args, "json", False) else line)
+    print(json.dumps(obj, ensure_ascii=True, indent=1) if getattr(args, "json", False) else line)
 
 
 def main(argv=None):
@@ -199,11 +234,19 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("snapshot", help="record BASE / PRE_STATUS / PRE_HASHES before any work")
     p.add_argument("--json", action="store_true")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--force", action="store_true",
+                   help="re-take a snapshot over an existing one; a discarded LOCK is recorded and fails `check`")
+    g.add_argument("--rebase-pre", action="store_true",
+                   help="re-record pre-change state (human edited the worktree meanwhile); LOCK is kept")
     p = sub.add_parser("lock", help="fingerprint acceptance files (Gate 0A LOCK)")
     p.add_argument("files", nargs="+")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--no-auto", action="store_true", help="do not also lock conftest.py / runner config that can "
+                   "override the locked files")
     p = sub.add_parser("check", help="run every decidable delivery check")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--tier3", action="store_true", help="pure Tier 3 task: no LOCK required (status SKIP, not FAIL)")
     p.add_argument("--base", help="compare against this revision instead of the snapshot BASE")
     p.add_argument("--paths", nargs="+", help="scan these files/dirs whole (no-git or explicit mode)")
     p.add_argument("--include-docs", action="store_true", help="also scan .md/.rst/.txt prose files")
