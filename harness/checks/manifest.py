@@ -11,6 +11,7 @@ import os
 from . import gitio
 
 MANIFEST = ".agents/verification-templates/tier1-scope.md"
+TEMPLATES = ".agents/verification-templates"
 
 
 def inspect(root, is_git=True):
@@ -66,6 +67,48 @@ def tier1_changed(changed, renamed, prefixes):
     return out
 
 
+def template_shas(root, is_git=True):
+    """Every file under the templates directory with its worktree and HEAD blob sha (None when absent there)."""
+    out = {}
+    base = os.path.join(root, *TEMPLATES.split("/"))
+    for dirpath, _, files in os.walk(base):
+        for f in files:
+            full = os.path.join(dirpath, f)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            out[rel] = dict(wt=gitio.file_sha(root, rel), head=None)
+    if is_git and gitio.head(root):
+        out_ls = gitio.git(root, "ls-tree", "-r", "-z", "--full-tree", "HEAD", "--", TEMPLATES).stdout
+        for item in out_ls.split(b"\0"):
+            if not item or b"\t" not in item:
+                continue
+            meta, path = item.split(b"\t", 1)
+            parts = meta.split()
+            rel = path.decode("utf-8", "surrogateescape")
+            if len(parts) == 3 and parts[1] == b"blob":
+                out.setdefault(rel, dict(wt=None, head=None))["head"] = parts[2].decode()
+    return out
+
+
+def template_drift(root, is_git, before):
+    """Paths under the templates directory added, removed or changed since the snapshot (any commit state)."""
+    old = (before or {}).get("templates") or {}
+    now = template_shas(root, is_git)
+    bad = []
+    for p in sorted(set(old) | set(now)):
+        was = (old.get(p) or {}).get("wt")
+        cur = (now.get(p) or {}).get("wt")
+        if was != cur:
+            bad.append((p, "added" if p not in old else "removed" if p not in now else "changed"))
+    return bad
+
+
+def snapshot_view(root, is_git):
+    d = inspect(root, is_git)
+    d["present"] = os.path.exists(os.path.join(root, *MANIFEST.split("/")))
+    d["templates"] = template_shas(root, is_git)
+    return d
+
+
 def check(root, is_git, state, changed, renamed):
     now = inspect(root, is_git)
     before = (state or {}).get("manifest")
@@ -75,16 +118,18 @@ def check(root, is_git, state, changed, renamed):
         res["status"] = "fail"
         res["reasons"] = now["reasons"] + ["manifest was clean at snapshot and changed during the task: "
                                            "the manifest belongs to the human; propose the change instead"]
-    if now["state"] == "approved":
+    for p, kind in template_drift(root, is_git, before):
+        res["status"] = "fail"
+        res["reasons"] = list(res["reasons"]) + ["verification template %s during the task: %s (the directory "
+                                                 "belongs to the human; propose the change instead)" % (kind, p)]
+    approved_before = before is None or (before.get("state") == "approved" and before.get("tracked_clean"))
+    if now["state"] == "approved" and approved_before:
         res["tier1_changed"] = tier1_changed(changed, renamed, now["prefixes"])
     else:
         res["tier1_changed"] = []
-        res["note"] = "no approved manifest: the whole task takes the highest tier any part of it reaches"
+        res["note"] = ("no approved manifest at snapshot: the whole task takes the highest tier any part of it "
+                       "reaches" if before is None else
+                       "manifest was not tracked, clean and approved at snapshot: it does not narrow scope")
     res["not_covered"] = "dependency walk and doubt escalation (references/scoped-tiering.md) remain manual"
     return res
 
-
-def snapshot_view(root, is_git):
-    d = inspect(root, is_git)
-    d["present"] = os.path.exists(os.path.join(root, *MANIFEST.split("/")))
-    return d

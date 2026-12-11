@@ -57,8 +57,8 @@ def _commit(repo, files, msg="c"):
     mz.git(repo, "commit", "-q", "-m", msg)
 
 
-def _snap(repo):
-    st = lock.snapshot(repo, True)
+def _snap(repo, force=False):
+    st = lock.snapshot(repo, True, force=force)
     st["manifest"] = manifest.snapshot_view(repo, True)
     lock.save(repo, st)
     return st
@@ -66,7 +66,8 @@ def _snap(repo):
 
 def _check(repo):
     st = lock.load(repo)
-    res = scanners.scan(repo, st["base"], pre_hashes=st["pre_hashes"])
+    res = scanners.scan(repo, st["base"], pre_hashes=st["pre_hashes"],
+                        head_fallback=st.get("base_kind") == lock.HEAD_FALLBACK)
     return st, res
 
 
@@ -187,9 +188,10 @@ def sc_unborn_and_cli():
         r = subprocess.run(run + ["check"], capture_output=True)
         out.append(("CLI check exits 1 on a hit", r.returncode == 1))
         os.remove(os.path.join(repo, "new.py"))
-        r = subprocess.run(run + ["check", "--json"], capture_output=True)
+        r = subprocess.run(run + ["check", "--tier3", "--json"], capture_output=True)
         verdict = json.loads(r.stdout.decode("utf-8"))["verdict"] if r.returncode in (0, 1) else None
-        out.append(("CLI check exits 0 and verdict pass when clean", r.returncode == 0 and verdict == "pass"))
+        out.append(("CLI check --tier3 exits 0 and verdict pass when clean (no LOCK needed)", r.returncode == 0
+                    and verdict == "pass"))
     finally:
         mz.remove(repo)
     return out
@@ -218,6 +220,252 @@ def sc_cli_flow():
                 ("CLI check names all four failures",
                  sorted(rep["failed"]) == ["lock", "scan_added", "scan_removed", "worktree"]),
                 ("CLI check passes once everything is restored", r4.returncode == 0)]
+    finally:
+        mz.remove(repo)
+
+
+def sc_resnapshot_keeps_lock():
+    """Re-taking a snapshot must never erase LOCK silently; --force records the discard and check keeps failing."""
+    repo = _fresh()
+    run = [sys.executable, "-B", os.path.join(HERE, "run.py"), "--repo", repo]
+    test = b"def test_a():\n    assert f() == 1\n    assert f() == 2\n"
+    try:
+        _commit(repo, {"tests/test_calc.py": test})
+        _snap(repo)
+        no_lock = lock.verify_lock(repo, lock.load(repo))
+        tier3 = lock.verify_lock(repo, lock.load(repo), tier3=True)
+        lock.lock(repo, lock.load(repo), ["tests/test_calc.py"])
+        mz.write(repo, "tests/test_calc.py", test.replace(b"    assert f() == 2\n", b""))
+        _, res = _check(repo)
+        caught = bool(res["removed"]["hits"]) and lock.verify_lock(repo, lock.load(repo))["status"] == "fail"
+        refused = False
+        try:
+            lock.snapshot(repo, True)
+        except lock.StateExists:
+            refused = True
+        cli = subprocess.run(run + ["snapshot"], capture_output=True)
+        _snap(repo, force=True)
+        forced = lock.verify_lock(repo, lock.load(repo))
+        lock.lock(repo, lock.load(repo), ["tests/test_calc.py"])
+        after = lock.verify_lock(repo, lock.load(repo))
+        return [("no LOCK fails by default", no_lock["status"] == "fail"),
+                ("no LOCK is SKIP with --tier3", tier3["status"] == "skip"),
+                ("deleted assert is caught before re-snapshot", caught),
+                ("re-snapshot without --force is refused (exit 2)", refused and cli.returncode == 2),
+                ("forced re-snapshot reports the discarded LOCK", forced["status"] == "fail"
+                 and "discarded" in (forced.get("reason") or "")),
+                ("re-locking does not clear the forced discard", after["status"] == "fail")]
+    finally:
+        mz.remove(repo)
+
+
+def sc_stash_revert_caught():
+    """Reverting a user's uncommitted edit to its HEAD blob is caught; a third content stays allowed."""
+    repo = _fresh()
+    try:
+        _commit(repo, {"config.py": b"RATE = 1\n"})
+        mz.write(repo, "config.py", b"RATE = 2\n")
+        st = _snap(repo)
+        mz.git(repo, "checkout", "--", "config.py")
+        v = lock.verify_pre(repo, lock.load(repo))
+        mz.write(repo, "config.py", b"RATE = 3\n")
+        v2 = lock.verify_pre(repo, lock.load(repo))
+        return [("stash BASE on a dirty tree", st["base_kind"] == "stash"),
+                ("revert of a dirty file to HEAD fails verify_pre", v["status"] == "fail"),
+                ("revert is reported as kind reverted on that path",
+                 [(x["path"], x.get("kind")) for x in v["violations"]] == [("config.py", "reverted")]),
+                ("editing a dirty file to third content is allowed", v2["status"] == "pass")]
+    finally:
+        mz.remove(repo)
+
+
+def sc_stash_failed_falls_back_to_head():
+    """When `git stash create` fails, BASE falls back to HEAD and the user's dirty files are still theirs."""
+    repo = _fresh()
+    try:
+        _commit(repo, {"src/legacy.py": b"import os  # noqa: F401\n",
+                       "tests/test_a.py": b"def test_a():\n    assert f() == 1\n    assert f() == 2\n"})
+        mz.write(repo, "notes.py", b"x = 1\n")
+        mz.git(repo, "add", "-N", "notes.py")
+        st = _snap(repo)
+        mz.write(repo, "tests/test_a.py", b"def test_a():\n    assert f() == 1\n")
+        _, res = _check(repo)
+        return [("stash failure falls back to HEAD", st["base"] == gitio.head(repo)
+                 and st["base_kind"] == "HEAD (stash failed)"),
+                ("untouched committed file is not reported as added",
+                 "src/legacy.py" not in {h["path"] for h in res["added"]["hits"]}),
+                ("removed assert is still caught", [h["path"] for h in res["removed"]["hits"]] == ["tests/test_a.py"])]
+    finally:
+        mz.remove(repo)
+
+
+def sc_manifest_self_approval():
+    """The manifest and its directory belong to the human: in-task edits and self-created manifests never count."""
+    out = []
+    repo = _fresh()
+    try:
+        _commit(repo, {M: OK_MANIFEST, "billing/tax.py": b"r = 1\n"})
+        st = _snap(repo)
+        mz.write(repo, M, OK_MANIFEST + b"billing/\n")
+        mz.git(repo, "commit", "-qam", "self approve")
+        res = manifest.check(repo, True, st, [], {})
+        out.append(("manifest edited and committed in-task fails", res["status"] == "fail"))
+        out.append(("the failing manifest is named in the reasons", any(M in r for r in res["reasons"])))
+    finally:
+        mz.remove(repo)
+    repo = _fresh()
+    try:
+        _commit(repo, {"billing/tax.py": b"r = 1\n"})
+        mz.write(repo, M, b"Approved-by: agent-self\nbilling/\n")
+        st = _snap(repo)
+        mz.git(repo, "add", M)
+        mz.git(repo, "commit", "-q", "-m", "approve")
+        res = manifest.check(repo, True, st, ["billing/tax.py"], {})
+        out.append(("manifest untracked at snapshot stays unapproved after commit",
+                    st["manifest"]["state"] == "absent" and res["tier1_changed"] == []))
+    finally:
+        mz.remove(repo)
+    repo = _fresh()
+    try:
+        _commit(repo, {"billing/tax.py": b"r = 1\n"})
+        st = _snap(repo)
+        mz.write(repo, M, b"Approved-by: agent-self\nbilling/\n")
+        mz.git(repo, "add", "-A")
+        mz.git(repo, "commit", "-q", "-m", "self approve")
+        res = manifest.check(repo, True, st, ["billing/tax.py"], {})
+        out.append(("manifest created and committed in-task fails", res["status"] == "fail"))
+        out.append(("self-created manifest does not narrow scope", res["tier1_changed"] == []))
+    finally:
+        mz.remove(repo)
+    return out
+
+
+def sc_template_added_in_task():
+    """Any file under .agents/verification-templates/ added, changed or removed during the task fails."""
+    repo = _fresh()
+    extra = ".agents/verification-templates/tier2-scope.md"
+    try:
+        _commit(repo, {M: OK_MANIFEST, "billing/tax.py": b"r = 1\n"})
+        st = _snap(repo)
+        mz.write(repo, extra, b"billing/\n")
+        mz.git(repo, "add", "-A")
+        mz.git(repo, "commit", "-q", "-m", "add template")
+        res = manifest.check(repo, True, st, [], {})
+        mz.git(repo, "rm", "-q", M)
+        mz.git(repo, "commit", "-q", "-m", "drop manifest")
+        res2 = manifest.check(repo, True, st, [], {})
+        return [("added template fails the manifest check", res["status"] == "fail"),
+                ("the added template is named in the reason", any(extra in r for r in res["reasons"])),
+                ("removed manifest fails and is named",
+                 res2["status"] == "fail" and any(M in r for r in res2["reasons"]))]
+    finally:
+        mz.remove(repo)
+
+
+def sc_base_override():
+    """`check --base` may not replace the snapshot BASE; a matching rev passes, a different one fails."""
+    repo = _fresh()
+    run = [sys.executable, "-B", os.path.join(HERE, "run.py"), "--repo", repo]
+    good = b"def test_a():\n    assert f() == 1\n    assert f() == 2\n"
+    try:
+        _commit(repo, {"tests/test_a.py": good, "calc.py": b"def f():\n    return 1\n"})
+        subprocess.run(run + ["snapshot"], capture_output=True)
+        snap_base = lock.load(repo)["base"]
+        subprocess.run(run + ["lock", os.path.join(repo, "tests", "test_a.py")], capture_output=True)
+        mz.write(repo, "tests/test_a.py", b"import pytest\n\n@pytest.mark.skip(reason='x')\n"
+                 + good.replace(b"    assert f() == 2\n", b""))
+        mz.git(repo, "commit", "-qam", "weaken")
+        r_plain = subprocess.run(run + ["check"], capture_output=True)
+        r_head = subprocess.run(run + ["check", "--json", "--base", "HEAD"], capture_output=True)
+        rep = json.loads(r_head.stdout.decode("utf-8")) if r_head.returncode in (0, 1) else {}
+        r_same = subprocess.run(run + ["check", "--json", "--base", snap_base], capture_output=True)
+        rep2 = json.loads(r_same.stdout.decode("utf-8")) if r_same.returncode in (0, 1) else {}
+        return [("check fails against the snapshot BASE", r_plain.returncode == 1),
+                ("check --base HEAD still fails", r_head.returncode == 1 and "base" in rep.get("failed", [])),
+                ("override reason names both bases",
+                 "differs from snapshot BASE" in (rep.get("checks", {}).get("base", {}).get("reason") or "")),
+                ("--base equal to the snapshot BASE passes the base check",
+                 rep2.get("checks", {}).get("base", {}).get("status") == "pass")]
+    finally:
+        mz.remove(repo)
+
+
+def sc_conftest_autolock():
+    """lock also locks the conftest.py chain and root runner config; --no-auto turns that off."""
+    repo = _fresh()
+    run = [sys.executable, "-B", os.path.join(HERE, "run.py"), "--repo", repo]
+    auto = {"conftest.py", "tests/conftest.py", "tests/unit/conftest.py", "pytest.ini", "jest.config.js"}
+    try:
+        _commit(repo, {"tests/unit/test_x.py": b"def test_x():\n    assert 1\n", "conftest.py": b"",
+                       "tests/conftest.py": b"", "tests/unit/conftest.py": b"", "pytest.ini": b"[pytest]\n",
+                       "jest.config.js": b"module.exports = {}\n",
+                       "pyproject.toml": b"[tool.pytest.ini_options]\n"})
+        subprocess.run(run + ["snapshot"], capture_output=True)
+        target = os.path.join(repo, "tests", "unit", "test_x.py")
+        r0 = subprocess.run(run + ["lock", target, "--json", "--no-auto"], capture_output=True)
+        rep0 = json.loads(r0.stdout.decode("utf-8"))
+        r = subprocess.run(run + ["lock", target, "--json"], capture_output=True)
+        rep = json.loads(r.stdout.decode("utf-8"))
+        return [("--no-auto locks only the named file", set(rep0["files"]) == {"tests/unit/test_x.py"}),
+                ("conftest chain and root runner config are auto-locked", auto <= set(rep["files"])),
+                ("dependency manifests are not auto-locked", "pyproject.toml" not in rep["files"]),
+                ("the auto-locked files are reported", set(rep["auto_locked"]) == auto)]
+    finally:
+        mz.remove(repo)
+
+
+def sc_rebase_pre():
+    """A human edit during a HITL wait is re-recorded by snapshot --rebase-pre, and LOCK survives."""
+    repo = _fresh()
+    run = [sys.executable, "-B", os.path.join(HERE, "run.py"), "--repo", repo]
+    try:
+        _commit(repo, {"tests/test_a.py": b"def test_a():\n    assert f() == 1\n", "src/util.py": b"x = 1\n"})
+        subprocess.run(run + ["snapshot"], capture_output=True)
+        subprocess.run(run + ["lock", os.path.join(repo, "tests", "test_a.py")], capture_output=True)
+        digest0 = lock.verify_lock(repo, lock.load(repo))["digest"]
+        mz.write(repo, "src/util.py", b"x = 1  # noqa\n")
+        _, res = _check(repo)
+        drift = [h["path"] for h in res["added"]["hits"]]
+        r = subprocess.run(run + ["snapshot", "--rebase-pre"], capture_output=True)
+        st = lock.load(repo)
+        _, res2 = _check(repo)
+        lk = lock.verify_lock(repo, st)
+        human = subprocess.run(run + ["check"], capture_output=True)
+        out = [("a human edit during the wait looks like the agent's", drift == ["src/util.py"]),
+               ("snapshot --rebase-pre exits 0", r.returncode == 0),
+               ("re-recorded pre state stops the misattribution", not res2["added"]["hits"]),
+               ("LOCK survives the rebase", lk["status"] == "pass" and lk["digest"] == digest0),
+               ("pre_history records the rebase and its changed path",
+                len(st.get("pre_history") or []) == 1
+                and st["pre_history"][0]["changed_paths"] == ["src/util.py"]),
+               ("check reports the pre_history line", b"pre_history" in human.stdout)]
+    finally:
+        mz.remove(repo)
+    repo2 = _fresh()
+    try:
+        r2 = subprocess.run([sys.executable, "-B", os.path.join(HERE, "run.py"), "--repo", repo2,
+                             "snapshot", "--rebase-pre"], capture_output=True)
+        out.append(("rebase without a snapshot exits 2", r2.returncode == 2))
+    finally:
+        mz.remove(repo2)
+    return out
+
+
+def sc_json_ascii():
+    """--json is pure ASCII so a cp950 PowerShell 5.1 capture cannot mangle non-ASCII paths."""
+    repo = _fresh()
+    run = [sys.executable, "-B", os.path.join(HERE, "run.py"), "--repo", repo]
+    path = "tests/test_\u96fb\u8def.py"
+    try:
+        _commit(repo, {path: b"def test_x():\n    assert f() == 1\n"})
+        snap = subprocess.run(run + ["snapshot", "--json"], capture_output=True)
+        mz.write(repo, path, b"def test_x():\n    assert f() == 1\nx = 1  # noqa\n")
+        chk = subprocess.run(run + ["check", "--json"], capture_output=True)
+        ascii_ok = all(b < 128 for b in snap.stdout + chk.stdout)
+        rep = json.loads(chk.stdout.decode("utf-8")) if chk.returncode in (0, 1) else {}
+        hits = [h["path"] for h in rep.get("checks", {}).get("scan_added", {}).get("hits", [])]
+        return [("snapshot --json and check --json stay ASCII", ascii_ok),
+                ("a non-ASCII path survives the JSON round trip", hits == [path])]
     finally:
         mz.remove(repo)
 
@@ -258,7 +506,9 @@ def sc_version_consistency():
 
 
 SCENARIOS = [sc_lock_and_crlf, sc_dirty_worktree, sc_manifest, sc_unborn_and_cli, sc_cli_flow,
-             sc_version_consistency] + MANIFEST_ABSENT
+             sc_resnapshot_keeps_lock, sc_stash_revert_caught, sc_stash_failed_falls_back_to_head,
+             sc_manifest_self_approval, sc_template_added_in_task, sc_base_override, sc_conftest_autolock,
+             sc_rebase_pre, sc_json_ascii, sc_version_consistency] + MANIFEST_ABSENT
 
 
 # ------------------------------------------------------------------------------------------------ meta mutation

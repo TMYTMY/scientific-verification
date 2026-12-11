@@ -284,11 +284,12 @@ def _pair_moves(deleted, new_docs):
 
 
 # ---------------------------------------------------------------------------------------------------------- scan
-def scan(repo, base, pre_hashes=None, include_docs=False, exclude=()):
+def scan(repo, base, pre_hashes=None, include_docs=False, exclude=(), head_fallback=False):
     """Scan the worktree against ``base`` (a commit, a `git stash create` snapshot, or None for an empty tree).
 
     ``pre_hashes`` ({path: blob sha}) marks pre-existing untracked/dirty files: unchanged ones are the user's,
-    not the agent's, and are skipped.
+    not the agent's, and are skipped. ``head_fallback`` says BASE is HEAD because `git stash create` failed, so
+    the diff also carries the user's untouched dirty files and they get the same treatment.
     """
     pre_hashes = pre_hashes or {}
     rev = base or gitio.EMPTY_TREE
@@ -309,10 +310,10 @@ def scan(repo, base, pre_hashes=None, include_docs=False, exclude=()):
         return True
 
     def mine(p):  # not a pre-existing user file left exactly as the snapshot found it
-        return p not in pre_hashes or pre_hashes[p] != gitio.file_sha(repo, p)
+        return p not in pre_hashes or pre_hashes[p] != (gitio.file_sha(repo, p) or "<deleted>")
 
     new_files = [p for p in untracked_now if not _excluded(p, exclude) and mine(p)]
-    if base is None:  # no baseline commit: tracked files that still match the snapshot are the user's
+    if base is None or head_fallback:  # no baseline commit, or BASE fell back to HEAD: unchanged tracked files are the user's
         changes = [c for c in changes if mine(c.path)]
 
     need_old = [c.old_path for c in changes if c.status != "A" and (c.binary or c.rm_pre)
