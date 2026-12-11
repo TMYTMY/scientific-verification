@@ -23,6 +23,8 @@ import materialize as mz  # noqa: E402
 
 DEFAULT_TAGS = ["v3.4.0", "v3.4.1", "v3.4.2", "v3.4.3", "v3.5.1"]
 SCAN_FOR_KIND = {"added": 0, "untracked": 1, "removed": 2, "moved": 2}
+PAIRED = {"P05": ["P06"]}
+HARNESS = "harness"
 
 
 def bash_dq_unescape(s):
@@ -47,8 +49,13 @@ def scans_at(tag):
     return [bash_dq_unescape(l[l.index('"') + 1:l.rindex('"')]) for l in lines]
 
 
+def _with_partners(case):
+    by_id = {c["id"]: c for c in corpus.CASES}
+    return [case] + [by_id[p] for p in PAIRED.get(case["id"], [])]
+
+
 def run_old(code, case):
-    repo, base = mz.build([case])
+    repo, base = mz.build(_with_partners(case))
     try:
         args = [sys.executable, "-B", "-c", code] + ([] if case["kind"] == "untracked" else [base])
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
@@ -62,7 +69,7 @@ def run_old(code, case):
 
 def run_harness(case):
     from checks import scanners
-    repo, base = mz.build([case])
+    repo, base = mz.build(_with_partners(case))
     try:
         res = scanners.scan(repo, base)
         key = "added" if case["kind"] in ("added", "untracked") else "removed"
@@ -99,11 +106,13 @@ def main():
         if not a.no_harness:
             t0 = time.perf_counter()
             res = list(ex.map(lambda c: (c, run_harness(c)), cases))
-            columns["v3.6 harness"] = (res, time.perf_counter() - t0)
+            columns[HARNESS] = (res, time.perf_counter() - t0)
 
     names = list(columns)
-    groups = [("all", lambda c: True), ("CHANGELOG-derived", lambda c: c["origin"] != "v3.6"),
-              ("found in v3.6 (self-authored)", lambda c: c["origin"] == "v3.6")]
+    groups = [("all", lambda c: True),
+              ("CHANGELOG-derived", lambda c: c["origin"] not in ("v3.6", "v3.8 audit")),
+              ("found in v3.6 (self-authored)", lambda c: c["origin"] == "v3.6"),
+              ("v3.8 external audit", lambda c: c["origin"] == "v3.8 audit")]
     if a.markdown:
         print("| Version | Cases | Planted defects caught | False alarms on controls | Errors |")
         print("|---|---|---|---|---|")

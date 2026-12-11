@@ -2,6 +2,62 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
+## v3.8.0
+
+### Fixed — an external adversarial audit of v3.7.2 (7 high, 6 medium, 4 low findings)
+
+State the agent could previously rewrite on its own:
+
+- **Re-running `snapshot` erased LOCK**, and `check` treated "no LOCK" as a skip, so weakening a locked test and
+  re-snapshotting passed. `snapshot` now refuses to overwrite; `--force` records the discarded LOCK and every later
+  `check` fails; a missing LOCK fails unless `check --tier3`.
+- **A dirty tracked file reverted to `HEAD` passed** when `BASE` came from `git stash create`. Every dirty tracked
+  file is now recorded (`PRE_DIRTY`); reverting or deleting it fails `worktree`.
+- **`git stash create` failing (`git add -N`, unmerged paths) gave `BASE=N/A`**: the whole repo scanned as new
+  (false alarms) and deleted asserts went unseen. It now falls back to `HEAD` plus the dirty files' hashes; only an
+  unborn `HEAD` uses the empty tree.
+- **Committing the manifest in-task self-approved or narrowed Tier 1, and templates had no check at all.** Every file
+  under `.agents/verification-templates/` is fingerprinted at snapshot; any add/remove/change fails `manifest`, and
+  approval only counts if it held at snapshot.
+- **`check --base <rev>` let the agent pick its own baseline.** A `--base` different from the snapshot `BASE` fails.
+- **`conftest.py` was not locked**, so a fixture could swap the frozen input behind a locked test. `lock` now adds
+  every `conftest.py` up to the root plus root `pytest.ini` / `jest.config.*` / `vitest.config.*` (`--no-auto`).
+- `snapshot --rebase-pre` re-records pre-change state after a human edits during an approval wait, keeping LOCK.
+- `--json` output is ASCII-escaped, so a cp950 / PowerShell 5.1 capture cannot mangle non-ASCII paths.
+
+Scanner coverage (corpus 73 → 96 planted defects, 21 → 40 clean controls, still 100% / 0 false alarms):
+
+- New: test files renamed out of collection, `__test__ = False`, `collect_ignore`, `addopts --deselect`,
+  `//go:build ignore`, `#[cfg(any())]`, `|| true` in npm scripts, `continue-on-error: true`, `typeCheckingMode off`,
+  ruff `ignore = ["ALL"]`, `fail_under = 0`, aliased `@m.skip` / `@ut.skip`, `fit(`/`fdescribe(`, `it.only.each(`,
+  `test.concurrent.skip(`, `assert 1`, `assertEqual(r, r)`, `# doctest: +SKIP`, `cast('Any', x)`,
+  `assumeTrue(false)`.
+- Narrowed false alarms: Django `.only(`, Rust `.expect(` in production code, an `assert` replaced by `raise`, tests
+  reordered within a file, asserts extracted into a helper file, `"strict": false` in a JSON fixture, a variable named
+  `xfail`, a bare `skip()` call. Config rules now only apply to files where the setting takes effect.
+- Non-UTF-8 source: a PEP 263 coding cookie is honoured (a cp950 `'成功'` no longer swallows the next line); a file
+  with no cookie that is not UTF-8/UTF-16 is listed as `skipped_undecodable` instead of decoded lossily.
+- `backtest.py` reports the audit cases as their own group; against the v3.7.2 harness the extended corpus scores
+  73 / 96 caught and 8 / 40 false alarms.
+
+Text:
+
+- Self-healing: per-round rules now have a fixed order (beating `V*` wins; a stage drop always counts as a stall
+  whatever its error text, which re-closes the `S=3→1→3` loop the v3.5.1 fix intended to close; round 3 still red is
+  circuit-breaker (4)).
+- Gate 0A: "semantic Red" means a failure raised by the acceptance itself (pytest `Failed: DID NOT RAISE` counts);
+  in-place performance work splits into a passing equivalence part and a red speed-up part; a data positive control
+  goes into the verifier's own input; weak acceptance found at 0B is re-locked and must kill the surviving mutant;
+  removal, dependency upgrades, mixed bugfix + refactor and flaky bugs have a stated shape.
+- Replay may take fixed arguments (0 *interactive* args); `;` is allowed, `&&` is not; the PowerShell encoding line is
+  session setup; the 7-day window is one weekly cycle (14 days for weekly-seasonality claims, 28 for the
+  same-weekday check).
+- `references/manual-fallback.md`: the LOCK one-liner regained `sys.stdout.reconfigure` (lost in v3.6.0), and the
+  stash-failed `BASE` rule matches the harness.
+
+`selftest`: 96/96, 0/40, 64/64 scenarios; `selftest --meta`: 39/39 mutants killed (M21–M39 are new, one per hole).
+Not fixed: assertion weakening to `is not None` (too common legitimately).
+
 ## v3.7.2
 
 ### Fixed — the numbers the harness quotes about itself are now the numbers it has

@@ -9,9 +9,11 @@ Python). Everything here is what the harness does for you; doing it by hand is s
    `quotepath=false` keeps non-ASCII paths readable).
 2. `git hash-object --no-filters <each pre-existing untracked file>` → `PRE_HASHES` (`git stash create` never
    snapshots untracked files).
-3. `BASE`: clean or untracked-only → `git rev-parse --short HEAD`; dirty tracked files → `git stash create`; unborn
-   `HEAD` or `git stash create` exits non-zero (`git add -N`, unmerged entries) → `BASE=N/A` and hash every dirty file
-   into `PRE_HASHES`. Never reset, stash-push, revert or clean what existed before you started.
+3. `BASE`: clean or untracked-only → `git rev-parse --short HEAD`; dirty tracked files → `git stash create`; if
+   `git stash create` exits non-zero (`git add -N`, unmerged entries) → `BASE=HEAD` and hash every dirty file into
+   `PRE_HASHES`; only an unborn `HEAD` gives `BASE=N/A`. Also record `git hash-object --no-filters` of every dirty
+   tracked file (`PRE_DIRTY`): at delivery, one that now equals its `HEAD` blob was reverted, which is a violation.
+   Never reset, stash-push, revert or clean what existed before you started.
 4. Scratch exclude (never the repo `.gitignore`); then `git check-ignore -q .agents/scratch/x` must exit 0:
 
    ```bash

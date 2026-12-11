@@ -1,7 +1,7 @@
 ---
 name: scientific-verification
 description: "Use when a coding (feature, bugfix, refactor, performance, script, API/UI) or data deliverable (report, SQL, sheet, dashboard, reconciliation, DAG/ETL) must be proven correct: falsify first and lock acceptance by hash, orthogonal redundancy, invariants, hermetic replay; ship anything machine-decidable without a human in the loop."
-version: 3.7.2
+version: 3.8.0
 author: "TMYTMY"
 license: MIT
 platforms: [linux, macos, windows]
@@ -11,7 +11,7 @@ metadata:
     category: productivity
 ---
 
-# Scientific Verification Gate v3.7.2
+# Scientific Verification Gate v3.8.0
 
 Prove code, data, and reports correct via falsifiable experiments, mathematical invariants, and machine determinism. Four pillars: **falsify first, orthogonal redundancy, invariants, hermetic replay**. Shared rules and judgement calls live here; machine-decidable checks live in [harness/](./harness/README.md) (run, never re-type).
 
@@ -21,9 +21,9 @@ Prove code, data, and reports correct via falsifiable experiments, mathematical 
 
 | When | Command | Checks / records |
 |---|---|---|
-| Before touching anything | `python <skill>/harness/run.py snapshot` | `BASE`, `PRE_STATUS`, `PRE_HASHES`, scratch exclude, manifest state |
-| After Gate 0A pre-lock proof | `python <skill>/harness/run.py lock <acceptance files...>` | `LOCK` digest for Task Card |
-| Before delivery & after each self-heal round | `python <skill>/harness/run.py check` | `LOCK`, `PRE_HASHES`, blast radius, anti-cheat scans, manifest |
+| Before touching anything | `python <skill>/harness/run.py snapshot` | `BASE`, `PRE_STATUS`, `PRE_HASHES`, scratch exclude, manifest state; refuses to overwrite (`--force` is logged and fails `check`; `--rebase-pre` after a human edited during a wait) |
+| After Gate 0A pre-lock proof | `python <skill>/harness/run.py lock <acceptance files...>` | `LOCK` digest for Task Card; auto-adds `conftest.py` / runner config |
+| Before delivery & after each self-heal round | `python <skill>/harness/run.py check` | `LOCK` (missing = fail unless `--tier3`), `PRE_HASHES`, blast radius, anti-cheat scans, manifest/templates; `--base` must equal snapshot `BASE` |
 
 Exit `0` = pass, `1` = fail, `2` = usage/env error (`--json` for JSON). Fix or explain every hit one by one. **Not covered**: Gate 1 path independence, Gate 2 invariant choice, Gate 0B mutation, dependency walk/doubt escalation, metric definitions, HITL decisions. Benchmarks: [BACKTEST.md](./harness/BACKTEST.md). Without the harness, follow [references/manual-fallback.md](./references/manual-fallback.md) and write `"anti-cheat scans not run"` in the report.
 
@@ -37,7 +37,7 @@ Exit `0` = pass, `1` = fail, `2` = usage/env error (`--json` for JSON). Fix or e
 | **Tier 3** (pure styling, copy config, throwaway probes) | nothing extra |
 
 **Org / project conventions (read first):**
-- Search `.agents/verification-templates/` for a matching template with `Approved-by != TODO`; if found, use as `[template:name]` without asking.
+- Search `.agents/verification-templates/` for a matching template with `Approved-by != TODO` that was already tracked and clean before the task; if found, use as `[template:name]` without asking (`run.py check` fails if any template changes in-task).
 - Load any installed `*-conventions` skill (timezone, table names, architecture, terminology); it overrides generic defaults here.
 - Keep this file and `references/` generic: never write company data, real cases, or internal paths into them (distilled cases belong in project templates).
 

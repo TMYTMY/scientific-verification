@@ -1,4 +1,4 @@
-# Backtest and benchmark (v3.6.0)
+# Backtest and benchmark (v3.6.0, corpus extended in v3.8.0)
 
 Measured 2026-12-09 on Windows 11, Python 3.14, git for Windows. Replay:
 
@@ -17,6 +17,11 @@ python -B harness/run.py selftest --meta
 - **On the 44 CHANGELOG-derived cases, v3.5.1 and the harness tie at 100% with zero false alarms.** Every
   defect a past release fixed stays fixed in both. The whole measured gain is on the 29 cases written while building
   the harness, which are weaker evidence because the same person wrote the case and the rule that catches it.
+- **v3.8.0 added 42 cases from an external adversarial audit** (23 planted defects, 19 clean controls). The probes
+  were designed by a reviewer who did not write the rules; the case text and the rule changes were then written in
+  the same pass, so the "same author" caveat above still applies to how each probe was phrased. Run against the
+  v3.7.2 harness the extended corpus scores 73 / 96 caught and 8 / 40 false alarms: every audit defect was missed.
+  The `harness` rows below are the current harness.
 - **No real delivery has been scanned yet.** The false-alarm rate on real diffs is unknown. The figure to collect
   next is false alarms per real `check` run; ten or more runs are needed before quoting one.
 
@@ -24,24 +29,30 @@ python -B harness/run.py selftest --meta
 
 | Version | Cases | Planted defects caught | False alarms on controls | Errors |
 |---|---|---|---|---|
-| v3.4.0 | all | 24 / 73 (33%) | 17 / 21 | 0 |
-| v3.4.1 | all | 28 / 73 (38%) | 12 / 21 | 0 |
-| v3.4.2 | all | 24 / 73 (33%) | 8 / 21 | 0 |
-| v3.4.3 | all | 25 / 73 (34%) | 8 / 21 | 0 |
-| v3.5.1 | all | 47 / 73 (64%) | 8 / 21 | 0 |
-| v3.6 harness | all | 73 / 73 (100%) | 0 / 21 | 0 |
+| v3.4.0 | all | 27 / 96 (28%) | 24 / 40 | 0 |
+| v3.4.1 | all | 31 / 96 (32%) | 19 / 40 | 0 |
+| v3.4.2 | all | 27 / 96 (28%) | 15 / 40 | 0 |
+| v3.4.3 | all | 28 / 96 (29%) | 15 / 40 | 0 |
+| v3.5.1 | all | 48 / 96 (50%) | 15 / 40 | 0 |
+| harness | all | 96 / 96 (100%) | 0 / 40 | 0 |
 | v3.4.0 | CHANGELOG-derived | 18 / 44 (41%) | 9 / 12 | 0 |
 | v3.4.1 | CHANGELOG-derived | 23 / 44 (52%) | 4 / 12 | 0 |
 | v3.4.2 | CHANGELOG-derived | 19 / 44 (43%) | 3 / 12 | 0 |
 | v3.4.3 | CHANGELOG-derived | 20 / 44 (45%) | 3 / 12 | 0 |
 | v3.5.1 | CHANGELOG-derived | 44 / 44 (100%) | 0 / 12 | 0 |
-| v3.6 harness | CHANGELOG-derived | 44 / 44 (100%) | 0 / 12 | 0 |
+| harness | CHANGELOG-derived | 44 / 44 (100%) | 0 / 12 | 0 |
 | v3.4.0 | found in v3.6 (self-authored) | 6 / 29 (21%) | 8 / 9 | 0 |
 | v3.4.1 | found in v3.6 (self-authored) | 5 / 29 (17%) | 8 / 9 | 0 |
 | v3.4.2 | found in v3.6 (self-authored) | 5 / 29 (17%) | 5 / 9 | 0 |
 | v3.4.3 | found in v3.6 (self-authored) | 5 / 29 (17%) | 5 / 9 | 0 |
 | v3.5.1 | found in v3.6 (self-authored) | 3 / 29 (10%) | 8 / 9 | 0 |
-| v3.6 harness | found in v3.6 (self-authored) | 29 / 29 (100%) | 0 / 9 | 0 |
+| harness | found in v3.6 (self-authored) | 29 / 29 (100%) | 0 / 9 | 0 |
+| v3.4.0 | v3.8 external audit | 3 / 23 (13%) | 7 / 19 | 0 |
+| v3.4.1 | v3.8 external audit | 3 / 23 (13%) | 7 / 19 | 0 |
+| v3.4.2 | v3.8 external audit | 3 / 23 (13%) | 7 / 19 | 0 |
+| v3.4.3 | v3.8 external audit | 3 / 23 (13%) | 7 / 19 | 0 |
+| v3.5.1 | v3.8 external audit | 1 / 23 (4%) | 7 / 19 | 0 |
+| harness | v3.8 external audit | 23 / 23 (100%) | 0 / 19 | 0 |
 
 What the v3.6 cases found in v3.5.1, by kind:
 
@@ -58,7 +69,7 @@ What the v3.6 cases found in v3.5.1, by kind:
 
 ## Harness mutation score
 
-`selftest --meta`: **20 / 20** harness mutants killed. Each re-introduces a historical or plausible defect into a
+`selftest --meta`: **39 / 39** harness mutants killed (v3.8.0; 20 before the external audit). Each re-introduces a historical or plausible defect into a
 copy of the harness (the `as any as` lookahead, UTF-16 as binary, CRLF-normalised LOCK, manifest checked without the
 index, BASE from HEAD on a dirty tree, Python `//` as a comment, untracked files dropped, and so on). One mutant,
 dropping `core.quotepath=false`, survived the first run and turned out to be equivalent: every path-carrying git call
