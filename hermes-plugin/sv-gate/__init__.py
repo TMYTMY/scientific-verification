@@ -1,0 +1,638 @@
+"""sv-gate — structural gate that forces the `scientific-verification` harness to run.
+
+Two independent halves, both fail closed where it matters:
+
+* Part A (``pre_tool_call``) blocks a real ``git commit`` unless this task has a live harness
+  snapshot that still matches HEAD and the harness ``check`` passes — or the repo is exempt /
+  the command carries an explicit ``[sv-skip: reason]``. One snapshot therefore covers exactly
+  one commit: a snapshot left over from an earlier commit is archived and blocks.
+  ``git push`` is not gated (the code it ships was gated at commit).
+* Part B (``transform_llm_output``) appends an unverified-data warning to a reply that contains
+  SQL / a data conclusion when the session has no passing receipt for this turn. Receipts are
+  written by ``sv_run.py`` (shipped next to this file; run the verification command through it).
+
+Everything is read at call time so tests can redirect paths with env vars:
+
+    SV_GATE_HARNESS    harness entry point (default: the scientific-verification skill)
+    SV_GATE_LOG        commit-gate log  (default $HERMES_HOME/logs/sv-gate.jsonl)
+    SV_GATE_RECEIPTS   receipt file     (default $HERMES_HOME/cache/sv-gate/receipts.jsonl)
+    SV_GATE_CONFIG     exempt-repo list (default $HERMES_HOME/sv-gate.json, key ``exempt_repos``)
+
+No third-party packages; stdlib only.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import shlex
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+
+logger = logging.getLogger("gateway.run")  # same sink the gateway plugins use
+
+_HOME = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+DEFAULT_HARNESS = os.path.join(_HOME, "skills", "productivity", "scientific-verification", "harness", "run.py")
+DEFAULT_LOG = os.path.join(_HOME, "logs", "sv-gate.jsonl")
+DEFAULT_RECEIPTS = os.path.join(_HOME, "cache", "sv-gate", "receipts.jsonl")
+DEFAULT_CONFIG = os.path.join(_HOME, "sv-gate.json")
+
+UNRESOLVED_MSG = "sv-gate: cannot tell which repo; re-run with workdir=<repo> or git -C <repo>"
+EMPTY_SKIP_MSG = ("sv-gate: BLOCKED — [sv-skip: ] needs a reason; use [sv-skip: <why this commit "
+                  "skips the scientific-verification gate>].")
+RUN_HINT = ("Run: python3 %s snapshot → write acceptance → run.py lock <files> → run.py check. "
+            "Or add [sv-skip: reason].")
+EXEC_CODE_MSG = "sv-gate: run git commit through the terminal tool so it can be verified."
+
+SQL_MARKER = "\n\n（未經驗證：本回覆含 SQL／數據結論，但今次未有驗證收據。）"
+
+# Only commits carry new code; push ships what the commit gate already approved.
+GATED_SUBS = ("commit",)
+
+STATE_REL = os.path.join(".agents", "scratch", "sv-state.json")
+
+CHECK_TIMEOUT = 240          # brief: harness check gets 240 s
+RECEIPT_FALLBACK_SECONDS = 2 * 60 * 60
+
+# ----------------------------------------------------------------------------- env / paths
+
+
+def _harness_path() -> str:
+    return os.environ.get("SV_GATE_HARNESS") or DEFAULT_HARNESS
+
+
+def _log_path() -> str:
+    return os.environ.get("SV_GATE_LOG") or DEFAULT_LOG
+
+
+def _receipts_path() -> str:
+    return os.environ.get("SV_GATE_RECEIPTS") or DEFAULT_RECEIPTS
+
+
+def _config_path() -> str:
+    return os.environ.get("SV_GATE_CONFIG") or DEFAULT_CONFIG
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _no_snapshot_msg() -> str:
+    return ("sv-gate: no active snapshot for this task. Start with: python3 %s snapshot → write "
+            "acceptance → run.py lock <files> → run.py check." % _harness_path())
+
+
+def _stale_msg(old_head: str) -> str:
+    shown = (old_head or "")[:12] or "(unknown)"
+    return ("sv-gate: the snapshot belongs to an earlier commit (%s); it has been archived. Start "
+            "this task with run.py snapshot → write acceptance → run.py lock <files> → run.py check."
+            % shown)
+
+
+def _unreadable_msg(repo: str) -> str:
+    return ("sv-gate: BLOCKED — %s is unreadable JSON, so the snapshot cannot be verified (fail "
+            "closed; the file was left in place). Start this task with run.py snapshot."
+            % os.path.join(repo, STATE_REL))
+
+
+def _append_jsonl(path: str, record: dict) -> None:
+    """Best effort: a log that cannot be written must not change a gate verdict."""
+    try:
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        line = json.dumps(record, ensure_ascii=False, default=str) + "\n"
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
+    except Exception as exc:  # noqa: BLE001 - logging is never allowed to raise
+        logger.warning("sv-gate: could not write %s (%s)", path, exc)
+
+
+def _subprocess_env() -> dict:
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.setdefault("GIT_OPTIONAL_LOCKS", "0")
+    return env
+
+
+# ----------------------------------------------------------------------------- command parsing
+
+_SEGMENT_SPLIT = re.compile(r"&&|\|\||;|\n")
+_VALUE_GIT_OPTS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix"}
+_PREFIX_WRAPPERS = {"sudo", "env", "command", "nohup", "time", "exec", "builtin"}
+_SKIP_RE = re.compile(r"\[sv-skip:([^\]]*)\]")
+_EXEC_CODE_GIT_COMMIT_RE = re.compile(r"\bgit\b[^\n]*\bcommit\b")
+
+
+def _segments(command: str) -> list:
+    return [s.strip() for s in _SEGMENT_SPLIT.split(command) if s.strip()]
+
+
+def _tokens(segment: str) -> list:
+    seg = segment.strip().lstrip("({").rstrip(")}").strip()
+    try:
+        toks = shlex.split(seg, posix=True)
+    except ValueError:
+        toks = seg.split()
+    # drop `sudo` / `env FOO=1` style prefixes so `env git commit` is still seen
+    while toks:
+        if toks[0] in _PREFIX_WRAPPERS:
+            toks = toks[1:]
+            continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[0]):
+            toks = toks[1:]
+            continue
+        break
+    return toks
+
+
+def _git_invocation(tokens: list):
+    """``(subcommand, dash_c_dir)`` when *tokens* starts a git command, else None.
+
+    ``git log --grep commit`` → ``("log", None)``: the subcommand walk is what keeps a
+    grep pattern from being mistaken for a commit.
+    """
+    if not tokens:
+        return None
+    if os.path.basename(tokens[0]) not in ("git", "git.exe"):
+        return None
+    i, dash_c = 1, None
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "-C":
+            dash_c = tokens[i + 1] if i + 1 < len(tokens) else ""
+            i += 2
+            continue
+        if tok.startswith("-C") and len(tok) > 2:
+            dash_c = tok[2:]
+            i += 1
+            continue
+        if tok in _VALUE_GIT_OPTS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tok, dash_c
+    return None
+
+
+def _git_calls(command: str) -> list:
+    """Every git invocation in *command* as ``{sub, dash_c, cd, segment}``; cd state is tracked."""
+    calls, cd_dir = [], None
+    for segment in _segments(command):
+        toks = _tokens(segment)
+        if not toks:
+            continue
+        if toks[0] in ("cd", "pushd") and len(toks) > 1:
+            cd_dir = toks[1]
+            continue
+        found = _git_invocation(toks)
+        if found:
+            calls.append({"sub": found[0], "dash_c": found[1], "cd": cd_dir, "segment": segment})
+    return calls
+
+
+def _abs(path: str, base: str) -> str:
+    return os.path.abspath(os.path.join(base, os.path.expanduser(path)))
+
+
+def _resolve_dir(call: dict, args: dict):
+    """Repo directory in brief order: ``git -C``, last ``cd``, then ``args["workdir"]``."""
+    raw_workdir = args.get("workdir")
+    workdir = raw_workdir.strip() if isinstance(raw_workdir, str) and raw_workdir.strip() else ""
+    base = os.path.abspath(os.path.expanduser(workdir)) if workdir else os.getcwd()
+    if call.get("dash_c"):
+        return _abs(call["dash_c"], base), "git -C"
+    if call.get("cd"):
+        return _abs(call["cd"], base), "cd"
+    if workdir:
+        return os.path.abspath(os.path.expanduser(workdir)), "workdir"
+    return None, ""
+
+
+def _toplevel(repo_dir: str):
+    """``git rev-parse --show-toplevel`` from *repo_dir*, or None when it is not a git repo."""
+    if not os.path.isdir(repo_dir):
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo_dir, "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=15, env=_subprocess_env(),
+        )
+    except Exception as exc:  # noqa: BLE001 - missing git binary etc. = not a repo
+        logger.warning("sv-gate: rev-parse probe failed in %s (%s)", repo_dir, exc)
+        return None
+    if proc.returncode != 0:
+        return None
+    top = proc.stdout.strip().splitlines()
+    return os.path.realpath(top[0]) if top else None
+
+
+def _skip_reason(command: str):
+    """``None`` = no marker, ``""`` = marker with an empty reason, else the reason text."""
+    match = _SKIP_RE.search(command)
+    if match is None:
+        return None
+    return match.group(1).strip()
+
+
+def _exempt_repos() -> set:
+    try:
+        with open(_config_path(), encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except FileNotFoundError:
+        return set()
+    except Exception as exc:  # noqa: BLE001 - a broken config must not silently exempt anything
+        logger.warning("sv-gate: cannot read %s (%s) — treating as no exemptions", _config_path(), exc)
+        return set()
+    repos = raw.get("exempt_repos") if isinstance(raw, dict) else None
+    if not isinstance(repos, list):
+        return set()
+    out = set()
+    for item in repos:
+        if isinstance(item, str) and item.strip():
+            out.add(os.path.realpath(os.path.abspath(os.path.expanduser(item.strip()))))
+    return out
+
+
+# ----------------------------------------------------------------------------- snapshot state
+
+
+def _state_path(repo: str) -> str:
+    return os.path.join(repo, STATE_REL)
+
+
+def _read_state(repo: str):
+    """``(status, state)`` with status ``ok`` / ``missing`` / ``invalid``.
+
+    ``invalid`` covers unreadable JSON and a state without a ``head``: both fail closed, and
+    neither is ever renamed away (the file is evidence).
+    """
+    path = _state_path(repo)
+    if not os.path.isfile(path):
+        return "missing", None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            state = json.load(fh)
+    except (OSError, ValueError):
+        return "invalid", None
+    if not isinstance(state, dict) or not isinstance(state.get("head"), str) or not state["head"].strip():
+        return "invalid", None
+    return "ok", state
+
+
+def _current_head(repo: str) -> str:
+    try:
+        proc = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True,
+                              text=True, timeout=15, env=_subprocess_env())
+    except Exception:  # noqa: BLE001 - an unreadable HEAD only means "cannot compare"
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _archive_state(repo: str):
+    """Rename the state file to ``sv-state.<UTC yyyymmddTHHMMSS>.json``; never deletes."""
+    src = _state_path(repo)
+    if not os.path.isfile(src):
+        return None
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    folder = os.path.dirname(src)
+    dest = os.path.join(folder, "sv-state.%s.json" % stamp)
+    counter = 1
+    while os.path.exists(dest):
+        dest = os.path.join(folder, "sv-state.%s.%d.json" % (stamp, counter))
+        counter += 1
+    os.replace(src, dest)
+    return dest
+
+
+# ----------------------------------------------------------------------------- harness
+
+
+def _run_check(repo: str, harness: str):
+    """``(exit_code, stdout, stderr, seconds)``; exit_code ``"timeout"`` on TimeoutExpired."""
+    started = time.time()
+    try:
+        proc = subprocess.run(
+            [sys.executable, harness, "check", "--json"],
+            cwd=repo, capture_output=True, text=True, timeout=CHECK_TIMEOUT, env=_subprocess_env(),
+        )
+    except subprocess.TimeoutExpired:
+        return "timeout", "", "check timed out after %ss" % CHECK_TIMEOUT, time.time() - started
+    return proc.returncode, proc.stdout, proc.stderr, time.time() - started
+
+
+def _json_report(stdout: str):
+    """Parse ``check --json``; returns the report dict or None."""
+    text = (stdout or "").strip()
+    if not text:
+        return None
+    try:
+        report = json.loads(text)
+    except ValueError:
+        start, end = text.find("{"), text.rfind("}")
+        if start < 0 or end <= start:
+            return None
+        try:
+            report = json.loads(text[start:end + 1])
+        except ValueError:
+            return None
+    return report if isinstance(report, dict) else None
+
+
+def _fail_lines(report: dict) -> list:
+    """One line per failed check, straight from the JSON report (name + reason)."""
+    checks = report.get("checks") if isinstance(report.get("checks"), dict) else {}
+    failed = report.get("failed")
+    if not isinstance(failed, list):
+        failed = [name for name, value in checks.items()
+                  if isinstance(value, dict) and value.get("status") == "fail"]
+    lines = []
+    for name in failed:
+        check = checks.get(name) if isinstance(checks.get(name), dict) else {}
+        reason = check.get("reason")
+        if not reason and check.get("hits"):
+            hits = check["hits"][:5]
+            reason = "%d hit(s): %s" % (len(check["hits"]), ", ".join(
+                "%s:%s" % (hit.get("path"), hit.get("line")) for hit in hits if isinstance(hit, dict)))
+        if not reason and check.get("mismatch"):
+            reason = "LOCK mismatch: " + ", ".join(
+                str(item.get("path")) for item in check["mismatch"][:5] if isinstance(item, dict))
+        lines.append("FAIL %s: %s" % (name, reason or "(no reason in report)"))
+    return lines
+
+
+def _raw_lines(stdout: str, stderr: str) -> list:
+    """Fallback when the report cannot be parsed: first 20 lines of stdout+stderr."""
+    text = "\n".join(part for part in (stdout or "", stderr or "") if part)
+    return [line.rstrip() for line in text.strip().splitlines()[:20]]
+
+
+def _block_message(repo: str, code, elapsed: float, lines: list) -> str:
+    header = ("sv-gate: BLOCKED — the scientific-verification check did not pass for %s "
+              "(harness exit %s, %.0fs)" % (repo, code, elapsed))
+    parts = [header]
+    if lines:
+        parts.append("\n".join(lines))
+    parts.append(RUN_HINT % _harness_path())
+    return "\n\n".join(parts)
+
+
+# ----------------------------------------------------------------------------- Part A hook
+
+
+def _gate_terminal(command: str, args: dict, session_id: str):
+    for call in _git_calls(command):
+        if call["sub"] not in GATED_SUBS:
+            continue
+        repo_dir, source = _resolve_dir(call, args)
+        if repo_dir is None:
+            return {"action": "block", "message": UNRESOLVED_MSG}
+        repo = _toplevel(repo_dir)
+        if repo is None:  # not a git repository: nothing to gate
+            continue
+
+        reason = _skip_reason(command)
+        if reason == "":
+            _append_jsonl(_log_path(), {
+                "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
+                "result": "blocked", "reason": "empty skip marker", "via": source,
+            })
+            return {"action": "block", "message": EMPTY_SKIP_MSG}
+        if reason:
+            _append_jsonl(_log_path(), {
+                "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
+                "reason": reason, "result": "skip", "via": source,
+            })
+            return None
+        if repo in _exempt_repos():
+            _append_jsonl(_log_path(), {
+                "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
+                "result": "exempt", "via": source,
+            })
+            continue
+
+        # One snapshot covers exactly one commit: check the state before spending a harness run.
+        status, state = _read_state(repo)
+        if status == "missing":
+            _append_jsonl(_log_path(), {
+                "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
+                "result": "blocked", "reason": "no active snapshot", "via": source,
+            })
+            return {"action": "block", "message": _no_snapshot_msg()}
+        if status == "invalid":
+            _append_jsonl(_log_path(), {
+                "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
+                "result": "blocked", "reason": "unreadable state file", "via": source,
+            })
+            return {"action": "block", "message": _unreadable_msg(repo)}
+
+        old_head = state["head"].strip()
+        current_head = _current_head(repo)
+        if current_head and current_head != old_head:
+            archived = _archive_state(repo)
+            _append_jsonl(_log_path(), {
+                "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
+                "result": "stale-archived", "via": source, "old_head": old_head,
+                "current_head": current_head, "archived": archived,
+            })
+            return {"action": "block", "message": _stale_msg(old_head)}
+
+        code, stdout, stderr, elapsed = _run_check(repo, _harness_path())
+        if code == 0:
+            _append_jsonl(_log_path(), {
+                "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
+                "result": "pass", "via": source, "ms": int(elapsed * 1000),
+            })
+            continue
+
+        report = _json_report(stdout) if code != "timeout" else None
+        lines = _fail_lines(report) if report else _raw_lines(stdout, stderr)
+        message = _block_message(repo, code, elapsed, lines)
+        _append_jsonl(_log_path(), {
+            "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
+            "result": "blocked", "via": source, "exit": code, "ms": int(elapsed * 1000),
+            "failed": lines[:20],
+        })
+        return {"action": "block", "message": message}
+    return None
+
+
+def _gate_execute_code(code: str, session_id: str):
+    """A commit written inside execute_code never reaches the terminal gate: refuse it."""
+    match = _EXEC_CODE_GIT_COMMIT_RE.search(code)
+    if match is None:
+        return None
+    reason = _skip_reason(code)
+    if reason == "":
+        _append_jsonl(_log_path(), {
+            "ts": _now_iso(), "session_id": session_id, "command": code[:400],
+            "result": "blocked", "reason": "empty skip marker", "via": "execute_code",
+        })
+        return {"action": "block", "message": EMPTY_SKIP_MSG}
+    if reason:
+        _append_jsonl(_log_path(), {
+            "ts": _now_iso(), "session_id": session_id, "command": code[:400],
+            "reason": reason, "result": "skip", "via": "execute_code",
+        })
+        return None
+    _append_jsonl(_log_path(), {
+        "ts": _now_iso(), "session_id": session_id, "command": code[:400],
+        "result": "blocked", "reason": "git commit inside execute_code", "via": "execute_code",
+    })
+    return {"action": "block", "message": EXEC_CODE_MSG}
+
+
+def _gate(tool_name: str, args, session_id: str):
+    if not isinstance(args, dict):
+        return None
+    if tool_name == "execute_code":
+        code = args.get("code")
+        return _gate_execute_code(code, session_id) if isinstance(code, str) else None
+    if tool_name != "terminal":
+        return None
+    command = args.get("command")
+    if not isinstance(command, str) or "git" not in command:
+        return None
+    return _gate_terminal(command, args, session_id)
+
+
+def _fail_closed(exc: Exception, tool_name: str, args, session_id: str) -> dict:
+    _append_jsonl(_log_path(), {
+        "ts": _now_iso(), "session_id": session_id,
+        "command": (args or {}).get("command") if isinstance(args, dict) else "",
+        "result": "error", "error": "%s: %s" % (type(exc).__name__, exc),
+    })
+    logger.warning("sv-gate: internal error, blocking (fail closed)", exc_info=True)
+    return {
+        "action": "block",
+        "message": "sv-gate: internal error, blocked to fail closed — %s: %s" % (type(exc).__name__, exc),
+    }
+
+
+def on_pre_tool_call(tool_name: str = "", args=None, session_id: str = "", **_kwargs):
+    """Block a `git commit` that has no live, passing scientific-verification snapshot."""
+    try:
+        return _gate(tool_name, args, session_id or "")
+    except Exception as exc:  # noqa: BLE001 - the hook must never raise into the agent loop
+        return _fail_closed(exc, tool_name, args, session_id or "")
+
+
+# ----------------------------------------------------------------------------- Part B state
+
+_turn_lock = threading.Lock()
+_turn_starts: dict = {}  # session_id -> (turn_id, epoch_seconds)
+
+
+def on_pre_llm_call(session_id: str = "", turn_id: str = "", **_kwargs):
+    """Remember when this session's current turn started (used to scope receipts)."""
+    if not session_id:
+        return None
+    with _turn_lock:
+        prev = _turn_starts.get(session_id)
+        if prev is None or (turn_id and prev[0] != turn_id):
+            _turn_starts[session_id] = (str(turn_id or ""), time.time())
+            if len(_turn_starts) > 512:  # keep the dict bounded in a long-lived gateway
+                oldest = min(_turn_starts, key=lambda key: _turn_starts[key][1])
+                if oldest != session_id:
+                    _turn_starts.pop(oldest, None)
+    return None
+
+
+def _turn_start(session_id: str):
+    with _turn_lock:
+        entry = _turn_starts.get(session_id)
+    return entry[1] if entry else None
+
+
+def _parse_ts(value):
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _has_receipt(session_id: str, since: float) -> bool:
+    try:
+        with open(_receipts_path(), encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                if str(record.get("session_id") or "") != session_id:
+                    continue
+                ts = _parse_ts(record.get("ts"))
+                if ts is not None and ts >= since and int(record.get("exit", 0) or 0) == 0:
+                    return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+    return False
+
+
+_FENCE_RE = re.compile(r"```([^\n`]*)\n(.*?)```", re.S)
+_SQL_RE = re.compile(r"(?is)\bselect\b.+?\bfrom\b")
+
+
+def has_sql_answer(text: str) -> bool:
+    """True when the reply carries a ```sql block, or SELECT … FROM inside any fenced block."""
+    for match in _FENCE_RE.finditer(text):
+        lang = match.group(1).strip().lower().split()
+        if lang and lang[0] == "sql":
+            return True
+        if _SQL_RE.search(match.group(2)):
+            return True
+    return False
+
+
+def on_transform_llm_output(response_text: str = "", session_id: str = "", **_kwargs):
+    """Append the unverified-data warning to a SQL/data answer with no receipt this turn."""
+    try:
+        if not isinstance(response_text, str) or not response_text.strip():
+            return None
+        if SQL_MARKER.strip() in response_text:
+            return None
+        if not has_sql_answer(response_text):
+            return None
+        since = _turn_start(session_id or "")
+        if since is None:
+            since = time.time() - RECEIPT_FALLBACK_SECONDS
+        if _has_receipt(session_id or "", since):
+            return None
+        return response_text + SQL_MARKER
+    except Exception:  # noqa: BLE001 - never break a reply over a label
+        logger.warning("sv-gate: transform_llm_output failed (reply unchanged)", exc_info=True)
+        return None
+
+
+# ----------------------------------------------------------------------------- registration
+
+
+def register(ctx) -> None:
+    ctx.register_hook("pre_tool_call", on_pre_tool_call)
+    ctx.register_hook("transform_llm_output", on_transform_llm_output)
+    ctx.register_hook("pre_llm_call", on_pre_llm_call)
+    logger.info("sv-gate: hooks registered (pre_tool_call, transform_llm_output, pre_llm_call)")

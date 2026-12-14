@@ -2,6 +2,29 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
+## v3.10.0
+
+### Added — `hermes-plugin/sv-gate`: the harness is enforced, not just documented
+
+Loading the skill never made an agent run the harness: across 23 loads in real use, `run.py` ran on zero deliveries
+(every run was an audit of the skill itself). Rules in prose are skipped; a gate in the line is not.
+
+- **Commit gate (`pre_tool_call`)**: a `git commit` through the terminal tool is blocked unless
+  `.agents/scratch/sv-state.json` exists, its `head` equals the current `HEAD`, and `run.py check --json` exits 0.
+  The block message lists each failed check and the snapshot → lock → check sequence.
+- **One snapshot, one commit**: a snapshot whose `head` is behind `HEAD` belongs to an earlier task. It is renamed to
+  `sv-state.<UTC stamp>.json` (never deleted) and the commit is blocked until a fresh snapshot. Without this, the first
+  verified commit left the gate open for every later commit in that repo.
+- `git commit` inside `execute_code` is refused (run it through the terminal so it can be checked).
+- `[sv-skip: <reason>]` allows and logs to `sv-gate.jsonl`; an empty reason is blocked. Internal errors fail closed.
+- **Data answers (`transform_llm_output`)**: a reply with fenced SQL and no passing receipt from this turn gets an
+  "unverified" line appended. Receipts come from `sv_run.py -- <verification command>` (exit 0 only).
+- 15 tests drive the hooks against real throwaway repos and the real harness, including the two-commit sequence.
+- Known gaps: commits via `ssh`, `docker exec` or a wrapper script bypass the hook; unfenced SQL is not labelled.
+
+No change to `SKILL.md` rules, `references/`, or the harness itself. Harness untouched:
+`selftest` 96/96, 0/40, 90/90 scenarios; `selftest --meta`: 48/48.
+
 ## v3.9.1
 
 ### Fixed — the harness's claims about itself are now checked (issue #3)

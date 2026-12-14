@@ -90,6 +90,7 @@ references/data.md      Pure data: reports, sheets, dashboards, SQL, reconciliat
 references/scoped-tiering.md   Several tiers in one diff: the manifest, the dependency walk, a worked example
 references/manual-fallback.md  What to do by hand when the harness cannot run
 CHANGELOG.md            What changed per version
+hermes-plugin/sv-gate/  Optional Hermes plugin that enforces the harness: blocks `git commit` until `run.py check` passes
 ```
 
 Mixed work (DAG/ETL/pipelines, export scripts, report generators) reads both references.
@@ -104,6 +105,13 @@ git clone https://github.com/TMYTMY/scientific-verification.git ~/.hermes/skills
 
 **Other agents** — use `SKILL.md` as a rules file and attach the relevant `references/` file per task type. Keep the
 `harness/` directory next to it (Python 3.8+, stdlib only); without it, follow `references/manual-fallback.md`.
+
+**Enforcement (Hermes, optional)** — loading the skill does not make an agent run the harness. In practice the skill
+was loaded 23 times and the harness ran on zero real deliveries. `hermes-plugin/sv-gate/` closes that gap with a
+`pre_tool_call` hook: a `git commit` is blocked unless the task has a fresh snapshot (one snapshot covers exactly one
+commit) and `run.py check` exits 0. `[sv-skip: <reason>]` is the logged escape hatch. It also labels SQL answers that
+carry no verification receipt. Install: copy the directory to `~/.hermes/plugins/sv-gate/`, add `sv-gate` to
+`plugins.enabled`, reload the gateway. Details in its README.
 
 ## Design principles
 
