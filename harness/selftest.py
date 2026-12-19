@@ -177,12 +177,15 @@ def sc_unborn_and_cli():
     out = []
     repo = mz.init_repo()
     try:
-        mz.write(repo, "old.py", b"a = f()  # type: ignore\n")
         st = _snap(repo)
+        mz.write(repo, "old.py", b"a = f()  # type: ignore\n")
+        reb = subprocess.run([sys.executable, "-B", os.path.join(HERE, "run.py"), "--repo", repo,
+                              "snapshot", "--rebase-pre"], capture_output=True)
         mz.write(repo, "new.py", b"b = g()  # noqa\n")
         _, res = _check(repo)
         out.append(("unborn HEAD: BASE=N/A, only new files scanned",
                     st["base"] is None and [h["path"] for h in res["added"]["hits"]] == ["new.py"]))
+        out.append(("--rebase-pre records the pre-existing untracked file", reb.returncode == 0))
         run = [sys.executable, "-B", os.path.join(HERE, "run.py"), "--repo", repo]
         r = subprocess.run(run + ["check", "--paths", os.path.join(repo, "does-not-exist")], capture_output=True)
         out.append(("missing --paths target exits 2", r.returncode == 2))
@@ -205,8 +208,9 @@ def sc_cli_flow():
     good_test = b"from calc import add\n\ndef test_add():\n    assert add(1, 2) == 3\n    assert add(-1, 1) == 0\n"
     try:
         _commit(repo, {"calc.py": b"def add(a, b):\n    return a + b\n", "tests/test_calc.py": good_test})
-        mz.write(repo, "notes.py", b"scratch = 1\n")
         r1 = subprocess.run(run + ["snapshot"], capture_output=True)
+        mz.write(repo, "notes.py", b"scratch = 1\n")
+        reb = subprocess.run(run + ["snapshot", "--rebase-pre"], capture_output=True)
         r2 = subprocess.run(run + ["lock", os.path.join(repo, "tests", "test_calc.py")], capture_output=True)
         mz.write(repo, "calc.py", b"def add(a, b):\n    return a + b  # type: ignore\n")
         mz.write(repo, "tests/test_calc.py", good_test.replace(b"    assert add(-1, 1) == 0\n", b""))
@@ -218,6 +222,7 @@ def sc_cli_flow():
         mz.write(repo, "notes.py", b"scratch = 1\n")
         r4 = subprocess.run(run + ["check"], capture_output=True)
         return [("CLI snapshot and lock exit 0", r1.returncode == 0 and r2.returncode == 0),
+                ("--rebase-pre records the note as a human edit", reb.returncode == 0),
                 ("CLI check names all four failures",
                  sorted(rep["failed"]) == ["lock", "scan_added", "scan_removed", "worktree"]),
                 ("CLI check passes once everything is restored", r4.returncode == 0)]
@@ -249,13 +254,17 @@ def sc_resnapshot_keeps_lock():
         forced = lock.verify_lock(repo, lock.load(repo))
         lock.lock(repo, lock.load(repo), ["tests/test_calc.py"])
         after = lock.verify_lock(repo, lock.load(repo))
+        history = lock.load(repo).get("lock_history") or []
+        cli_hist = subprocess.run(run + ["check"], capture_output=True)
         return [("no LOCK fails by default", no_lock["status"] == "fail"),
                 ("no LOCK is SKIP with --tier3", tier3["status"] == "skip"),
                 ("deleted assert is caught before re-snapshot", caught),
                 ("re-snapshot without --force is refused (exit 2)", refused and cli.returncode == 2),
-                ("forced re-snapshot reports the discarded LOCK", forced["status"] == "fail"
-                 and "discarded" in (forced.get("reason") or "")),
-                ("re-locking does not clear the forced discard", after["status"] == "fail")]
+                ("forced re-snapshot records lock_history (no poison)",
+                 any(h.get("reason") == lock.FORCED for h in history)),
+                ("re-locking after --force passes verify_lock", forced["status"] == "fail"
+                 and after["status"] == "pass"),
+                ("check lists lock_history", b"lock_history" in cli_hist.stdout)]
     finally:
         mz.remove(repo)
 
@@ -449,6 +458,62 @@ def sc_rebase_pre():
         out.append(("rebase without a snapshot exits 2", r2.returncode == 2))
     finally:
         mz.remove(repo2)
+    return out
+
+
+def sc_late_snapshot():
+    """Editing before `snapshot` is caught by late_snapshot; `--rebase-pre` records a human edit as exempt."""
+    out = []
+    repo = _fresh()
+    run = [sys.executable, "-B", os.path.join(HERE, "run.py"), "--repo", repo]
+    try:
+        _commit(repo, {"app.py": b"x = 1\n", "tests/test_a.py": b"def test_a():\n    assert f() == 1\n"})
+        mz.write(repo, "app.py", b"x = 1\ny = 2\n")
+        subprocess.run(run + ["snapshot"], capture_output=True)
+        subprocess.run(run + ["lock", os.path.join(repo, "tests", "test_a.py")], capture_output=True)
+        mz.git(repo, "add", "app.py")
+        chk = subprocess.run(run + ["check", "--json"], capture_output=True)
+        rep = json.loads(chk.stdout.decode("utf-8")) if chk.returncode in (0, 1) else {}
+        late = rep.get("checks", {}).get("late_snapshot", {})
+        out.append(("snapshot after editing fails late_snapshot",
+                    chk.returncode == 1 and "late_snapshot" in rep.get("failed", [])))
+        out.append(("reason says the snapshot was taken after the edit",
+                    "改動之後" in (late.get("reason") or "")))
+        out.append(("the edited path is named", "app.py" in (late.get("reason") or "")))
+    finally:
+        mz.remove(repo)
+    repo = _fresh()
+    run = [sys.executable, "-B", os.path.join(HERE, "run.py"), "--repo", repo]
+    try:
+        _commit(repo, {"app.py": b"x = 1\n", "tests/test_a.py": b"def test_a():\n    assert f() == 1\n"})
+        subprocess.run(run + ["snapshot"], capture_output=True)
+        mz.write(repo, "app.py", b"x = 1\ny = 2\n")
+        reb = subprocess.run(run + ["snapshot", "--rebase-pre"], capture_output=True)
+        subprocess.run(run + ["lock", os.path.join(repo, "tests", "test_a.py")], capture_output=True)
+        mz.git(repo, "add", "app.py")
+        chk = subprocess.run(run + ["check", "--json"], capture_output=True)
+        rep = json.loads(chk.stdout.decode("utf-8")) if chk.returncode in (0, 1) else {}
+        late = rep.get("checks", {}).get("late_snapshot", {})
+        out.append(("--rebase-pre recorded human edit does not fail late_snapshot",
+                    reb.returncode == 0 and chk.returncode == 0 and late.get("status") == "pass"))
+    finally:
+        mz.remove(repo)
+    repo = _fresh()
+    run = [sys.executable, "-B", os.path.join(HERE, "run.py"), "--repo", repo]
+    try:
+        _commit(repo, {"app.py": b"x = 1\n", "tests/test_a.py": b"def test_a():\n    assert f() == 1\n"})
+        mz.write(repo, "app.py", b"x = 1\ny = 2\n")  # pre-existing WIP, never staged
+        subprocess.run(run + ["snapshot"], capture_output=True)
+        mz.write(repo, "tests/test_a.py", b"def test_a():\n    assert f() == 2\n")
+        mz.git(repo, "add", "tests/test_a.py")
+        subprocess.run(run + ["lock", os.path.join(repo, "tests", "test_a.py")], capture_output=True)
+        chk = subprocess.run(run + ["check", "--json"], capture_output=True)
+        rep = json.loads(chk.stdout.decode("utf-8")) if chk.returncode in (0, 1) else {}
+        late = rep.get("checks", {}).get("late_snapshot", {})
+        out.append(("pre-existing dirty file left unstaged does not fail late_snapshot",
+                    chk.returncode == 0 and late.get("status") == "pass"))
+    finally:
+        mz.remove(repo)
     return out
 
 
@@ -655,7 +720,7 @@ def sc_not_covered_consistent():
 SCENARIOS = [sc_lock_and_crlf, sc_dirty_worktree, sc_manifest, sc_unborn_and_cli, sc_cli_flow,
              sc_resnapshot_keeps_lock, sc_stash_revert_caught, sc_stash_failed_falls_back_to_head,
              sc_manifest_self_approval, sc_template_added_in_task, sc_base_override, sc_conftest_autolock,
-             sc_rebase_pre, sc_json_ascii, sc_version_consistency, sc_not_covered_consistent,
+             sc_rebase_pre, sc_late_snapshot, sc_json_ascii, sc_version_consistency, sc_not_covered_consistent,
              sc_docs_counts] + MANIFEST_ABSENT
 
 

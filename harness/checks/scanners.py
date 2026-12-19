@@ -283,7 +283,11 @@ def _added_hits(doc, linenos):
                 or _rule(_RAW, RAW_RULES, raw[n - 1]) or _extra_rule(code[n - 1])
                 or (cfg and _rule(_CONFIG, CONFIG_RULES, raw[n - 1])) or _scoped_rule(scoped, raw[n - 1]))
         if rule:
-            hits.append(dict(path=doc.path, line=n, rule=rule, text=raw[n - 1].strip()[:200]))
+            hit = dict(path=doc.path, line=n, rule=rule, text=raw[n - 1].strip()[:200])
+            if rule == "lint-disable":
+                hit["hint"] = ("put sys.path.insert(...) before the imports so no '# noqa: E402' "
+                               "(or other lint-disable) is needed")
+            hits.append(hit)
     return hits
 
 

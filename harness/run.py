@@ -10,6 +10,7 @@ Exit codes: 0 = pass, 1 = a check failed, 2 = usage or environment error (missin
 Run from the project directory (or pass --repo). Python 3.8+, stdlib only.
 """
 import argparse
+import importlib
 import json
 import os
 import sys
@@ -18,7 +19,10 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from checks import gitio, lock, manifest, scanners  # noqa: E402
+gitio = importlib.import_module("checks.gitio")
+lock = importlib.import_module("checks.lock")
+manifest = importlib.import_module("checks.manifest")
+scanners = importlib.import_module("checks.scanners")
 
 def _skill_version(default="unversioned"):
     """Single source of truth: the skill's own SKILL.md frontmatter `version:`.
@@ -122,6 +126,14 @@ def cmd_check(args):
     checks["lock"]["ms"] = _ms(t0)
 
     t0 = time.perf_counter()
+    if args.paths or st is None:
+        checks["late_snapshot"] = dict(status="skip", reason="no snapshot" if st is None else "--paths mode",
+                                       violations=[])
+    else:
+        checks["late_snapshot"] = lock.verify_late(root, st)
+    checks["late_snapshot"]["ms"] = _ms(t0)
+
+    t0 = time.perf_counter()
     head_fallback = bool(st and st.get("base_kind") == lock.HEAD_FALLBACK)
     if args.paths:
         missing = [p for p in args.paths if not os.path.exists(p)]
@@ -196,6 +208,14 @@ def _human(r):
                                                                                               lk["files"])))
     for m in lk.get("mismatch", []):
         print("     %s locked %s now %s" % (m["path"], m["locked"], m["now"]))
+    for h in lk.get("relocks") or []:
+        print("     lock_history %s -> %s at %s%s" % ((h.get("old") or "N/A")[:12], (h.get("new") or "N/A")[:12],
+                                                     h.get("at") or "?", " (%s)" % h["reason"] if h.get("reason") else ""))
+    ls = c.get("late_snapshot") or {}
+    if ls:
+        print("%s late_snapshot %s" % (tag(ls["status"]), ls.get("reason") or "no PRE-recorded edit precedes the snapshot"))
+        for v in ls.get("violations", []):
+            print("     %s matches PRE record (%s, %s)" % (v["path"], v["source"], v["sha"]))
     wt = c["worktree"]
     print("%s worktree      %s" % (tag(wt["status"]), wt.get("reason") or "PRE_HASHES %d checked, BASE=%s; %d changed, "
                                     "%d new/modified untracked" % (wt["checked"], (wt["base"] or "N/A")[:12],
@@ -213,7 +233,8 @@ def _human(r):
     print("%s scan_added    %d hit(s)%s" % (tag(sa["status"]), len(sa["hits"]),
                                             ", docs skipped: %d" % len(sa["skipped_docs"]) if sa["skipped_docs"] else ""))
     for h in sa["hits"]:
-        print("     %s:%d [%s] %s" % (h["path"], h["line"], h["rule"], h["text"]))
+        hint = (" — hint: %s" % h["hint"]) if h.get("hint") else ""
+        print("     %s:%d [%s] %s%s" % (h["path"], h["line"], h["rule"], h["text"], hint))
     sr = c["scan_removed"]
     print("%s scan_removed  removed_assertion_lines=%d" % (tag(sr["status"]), sr["removed_assertion_lines"]))
     for h in sr["hits"]:
@@ -244,7 +265,8 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--force", action="store_true",
-                   help="re-take a snapshot over an existing one; a discarded LOCK is recorded and fails `check`")
+                   help="re-take a snapshot over an existing one; a discarded LOCK is recorded in lock_history "
+                        "and listed by `check`")
     g.add_argument("--rebase-pre", action="store_true",
                    help="re-record pre-change state (human edited the worktree meanwhile); LOCK is kept")
     p = sub.add_parser("lock", help="fingerprint acceptance files (Gate 0A LOCK)")

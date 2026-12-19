@@ -16,10 +16,10 @@ which `snapshot` git-excludes.
 
 State is append-only from the agent's side:
 
-- `snapshot` refuses to overwrite an existing snapshot. `snapshot --force` starts over, but a LOCK it discards is
-  recorded and makes every later `check` fail; locking again does not clear it.
+- `snapshot` refuses to overwrite an existing snapshot. `snapshot --force` starts over and records the discarded
+  LOCK in `lock_history`; `check` lists that history, and re-locking passes again.
 - `snapshot --rebase-pre` is for a human who edited the worktree while the agent waited for approval: it re-records
-  the pre-change state, keeps LOCK, and `check` prints the rebase.
+  the pre-change state, keeps LOCK, exempts those paths from `late_snapshot`, and `check` prints the rebase.
 - `lock` also locks every `conftest.py` from the locked file's directory up to the root, plus root `pytest.ini` and
   `jest.config.*` / `vitest.config.*`, because they can override what a locked test sees (`--no-auto` to opt out).
 - `check --base <rev>` fails when `<rev>` differs from the snapshot BASE: the agent cannot pick its own baseline.
@@ -29,7 +29,8 @@ State is append-only from the agent's side:
 
 | Check | Fails when | Notes |
 |---|---|---|
-| `lock` | any locked file's raw-byte hash changed or the file is gone; nothing was locked (unless `--tier3`); a LOCK was discarded by `snapshot --force` | same value as `git hash-object --no-filters`, so `CRLF`-only edits are caught |
+| `lock` | any locked file's raw-byte hash changed or the file is gone; nothing was locked (unless `--tier3`) | same value as `git hash-object --no-filters`, so `CRLF`-only edits are caught; `lock_history` is listed |
+| `late_snapshot` | a staged/modified/untracked file still equals its snapshot `PRE_DIRTY`/`PRE_HASHES` record and is not in `pre_history.changed_paths` — the snapshot was taken after editing | `snapshot --rebase-pre` exempts a human edit made during a wait |
 | `base` | `--base` differs from the snapshot BASE | only present when `--base` is passed |
 | `worktree` | a pre-existing untracked or dirty user file was deleted or overwritten, or a dirty tracked file was reverted to `HEAD` | also lists every changed and new untracked file: the blast radius to read |
 | `scan_added` | an added line contains an escape hatch, or a test file was renamed to a name the runner no longer collects | rules below; the user's untouched pre-existing files are never attributed to the agent |
@@ -58,7 +59,7 @@ carries this list in `not_covered`.
   23 / 19 from the v3.8 external audit. Locked by hash in
   [mutants/LOCK](./mutants/LOCK) *before* any check was written; `selftest` refuses to score a corpus that does not
   match. A new real escape becomes a new case plus a new LOCK line with a reason; old cases are never edited.
-- `selftest`: builds the corpus into a throwaway repo, runs the scans, then 90 end-to-end scenarios (LOCK with
+- `selftest`: builds the corpus into a throwaway repo, runs the scans, then 98 end-to-end scenarios (LOCK with
   `autocrlf`, dirty worktree and stash `BASE`, unborn `HEAD`, manifest HEAD-vs-BASE, staged/untracked/TODO manifests,
   CLI exit codes, the full snapshot → lock → check loop, and one per v3.8 audit hole). About 5 s.
 - `selftest --meta`: applies each mutant in [mutants/meta.py](./mutants/meta.py) to a copy of the harness and requires

@@ -21,7 +21,7 @@ Prove code, data, and reports correct via falsifiable experiments, invariants, a
 
 | When | Command | Checks |
 |---|---|---|
-| Before touching anything | `python <skill>/harness/run.py snapshot` | `BASE`, `PRE_STATUS`, `PRE_HASHES`, scratch exclude, manifest state; refuses to overwrite (`--force` is logged and fails `check`; `--rebase-pre` after a human edited during a wait) |
+| Before touching anything | `python <skill>/harness/run.py snapshot` | `BASE`, `PRE_STATUS`, `PRE_HASHES`, scratch exclude, manifest state; refuses to overwrite (`--force` logs the discarded LOCK in `lock_history`; `--rebase-pre` after a human edited during a wait) |
 | After Gate 0A pre-lock proof | `python <skill>/harness/run.py lock <acceptance files...>` | `LOCK` digest for Task Card; auto-adds `conftest.py` / runner config |
 | Before delivery & after each self-heal round | `python <skill>/harness/run.py check` | `LOCK` (missing = fail unless `--tier3`), `PRE_HASHES`, blast radius, anti-cheat scans, manifest/templates; `--base` must equal snapshot `BASE` |
 

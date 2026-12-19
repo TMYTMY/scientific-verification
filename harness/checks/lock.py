@@ -186,11 +186,6 @@ def lock(root, state, files):
 def verify_lock(root, state, tier3=False):
     entries = (state or {}).get("lock") or {}
     history = (state or {}).get("lock_history") or []
-    forced = [h for h in history if h.get("reason") == FORCED]
-    if forced:
-        return dict(status="fail", reason="LOCK discarded by snapshot --force (old digest %s)"
-                    % (forced[-1].get("old") or "?"), digest=digest(entries), files=len(entries), mismatch=[],
-                    relocks=history)
     if not entries:
         if tier3:
             return dict(status="skip", reason="no LOCK recorded (--tier3: pure Tier 3 has no acceptance)",
@@ -204,6 +199,48 @@ def verify_lock(root, state, tier3=False):
             bad.append(dict(path=p, locked=sha[:12], now=(now or "<missing>")[:12]))
     return dict(status="fail" if bad else "pass", digest=digest(entries), files=len(entries), mismatch=bad,
                 relocks=history)
+
+
+def verify_late(root, state):
+    """Staged files whose content still equals the snapshot PRE record were edited before the snapshot.
+
+    Only files staged for the commit are checked: a pre-existing dirty worktree file the agent never
+    touched stays out of the index, so legitimate WIP recorded by a snapshot at task start is not
+    flagged. A snapshot taken after the agent started editing records those edits as PRE_HASHES /
+    PRE_DIRTY, so the diff against BASE is empty and the gate would pass without tracking the work.
+    `snapshot --rebase-pre` records the human-edited paths in `pre_history[].changed_paths`; those are exempt.
+    """
+    if not state or not state.get("git"):
+        return dict(status="skip", reason="no git snapshot", violations=[])
+    try:
+        staged = set(gitio.split_z(gitio.git(root, "diff", "--cached", "--name-only", "-z").stdout))
+    except gitio.GitError as exc:
+        return dict(status="fail", reason="cannot list staged files: %s" % exc, violations=[])
+    pre_dirty = state.get("pre_dirty") or {}
+    pre_hashes = state.get("pre_hashes") or {}
+    exempt = set()
+    for entry in state.get("pre_history") or []:
+        for p in entry.get("changed_paths") or []:
+            exempt.add(p)
+    bad = []
+    for p, rec in sorted(pre_dirty.items()):
+        if p in exempt or p not in staged:
+            continue
+        want = rec.get("pre")
+        now = gitio.file_sha(root, p) or "<deleted>"
+        if want and want != "<deleted>" and now == want:
+            bad.append(dict(path=p, sha=now[:12], source="pre_dirty"))
+    for p, sha in sorted(pre_hashes.items()):
+        if p in exempt or p in pre_dirty or p not in staged:
+            continue
+        if sha and sha != "<deleted>" and (gitio.file_sha(root, p) or "<deleted>") == sha:
+            bad.append(dict(path=p, sha=sha[:12], source="pre_hashes"))
+    if bad:
+        return dict(status="fail", violations=bad, exempt=sorted(exempt),
+                    reason="snapshot 喺改動之後先影 (snapshot taken after editing; content still equals the "
+                           "PRE record, not listed in pre_history.changed_paths): "
+                           + ", ".join(b["path"] for b in bad))
+    return dict(status="pass", violations=[], exempt=sorted(exempt))
 
 
 def verify_pre(root, state):

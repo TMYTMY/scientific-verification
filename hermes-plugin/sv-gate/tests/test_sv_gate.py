@@ -77,7 +77,7 @@ def run(cmd, cwd=None, env=None):
 
 
 def make_repo():
-    """A fresh throwaway repo: one commit, then one modified file (pre-delivery situation)."""
+    """A fresh throwaway repo: one clean commit (edit after snapshotting when a task needs a change)."""
     path = tempfile.mkdtemp(prefix="repo-", dir=SCRATCH)
     for cmd in (["git", "init", "-q", "."],
                 ["git", "config", "user.email", "tests@example.com"],
@@ -88,8 +88,6 @@ def make_repo():
         fh.write(A_ORIGINAL)
     assert run(["git", "add", "a.py"], cwd=path).returncode == 0
     assert run(["git", "commit", "-qm", "init"], cwd=path).returncode == 0
-    with open(os.path.join(path, "a.py"), "w", encoding="utf-8") as fh:
-        fh.write(A_MODIFIED)
     return path
 
 
@@ -274,16 +272,17 @@ class SvGateTest(unittest.TestCase):
         repo = make_repo()
         state = self.state_file(repo)
 
-        # task 1: snapshot → acceptance → lock → check → allowed → the commit really lands
+        # task 1: snapshot → acceptance → lock → check → edit → allowed → the commit really lands
         self.snapshot_lock_check(repo)
+        with open(os.path.join(repo, "a.py"), "w", encoding="utf-8") as fh:
+            fh.write(A_MODIFIED)
         self.assertIsNone(self.gate("git commit -am task1", workdir=repo))
-        committed = run(["git", "commit", "-am", "task1"], cwd=repo)
+        self.assertEqual(run(["git", "add", "-A"], cwd=repo).returncode, 0)
+        committed = run(["git", "commit", "-qm", "task1"], cwd=repo)
         self.assertEqual(committed.returncode, 0, committed.stderr)
         self.assertEqual(len(run(["git", "rev-list", "HEAD"], cwd=repo).stdout.split()), 2)
 
-        # task 2: code edited again, no new snapshot → stale state archived + blocked
-        with open(os.path.join(repo, "a.py"), "a", encoding="utf-8") as fh:
-            fh.write("\n\ndef h():\n    return 3\n")
+        # task 2 starts without a new snapshot → stale state archived + blocked
         blocked = self.gate("git commit -am task2", workdir=repo)
         self.assertEqual(blocked["action"], "block")
         self.assertIn("earlier commit", blocked["message"])
@@ -296,10 +295,12 @@ class SvGateTest(unittest.TestCase):
         self.assertTrue(record["old_head"])
         self.assertNotEqual(record["old_head"], record["current_head"])
 
-        # task 2, done properly: fresh snapshot → lock → check → allowed
+        # task 2, done properly: fresh snapshot on the clean tree → lock → check → edit → allowed
         self.assertEqual(self.harness(repo, "snapshot").returncode, 0)
         self.assertEqual(self.harness(repo, "lock", "test_acceptance.py").returncode, 0)
         self.assertEqual(self.harness(repo, "check").returncode, 0)
+        with open(os.path.join(repo, "a.py"), "a", encoding="utf-8") as fh:
+            fh.write("\n\ndef h():\n    return 3\n")
         self.assertIsNone(self.gate("git commit -am task2", workdir=repo))
 
     def test_t12_missing_state_blocks_without_running_the_harness(self):
@@ -327,8 +328,7 @@ class SvGateTest(unittest.TestCase):
     def test_t14_execute_code_git_commit_is_refused(self):
         blocked = self.gate_code('import subprocess\nsubprocess.run(["git", "commit", "-m", "x"])')
         self.assertEqual(blocked["action"], "block")
-        self.assertEqual(blocked["message"],
-                         "sv-gate: run git commit through the terminal tool so it can be verified.")
+        self.assertEqual(blocked["message"], self.mod.UNRESOLVED_MSG)
         self.assertEqual(self.log_records()[-1]["via"], "execute_code")
 
         allowed = self.gate_code('subprocess.run(["git", "commit", "-m", "x"])  # [sv-skip: test]')
@@ -338,6 +338,11 @@ class SvGateTest(unittest.TestCase):
         self.assertIsNone(self.gate_code('subprocess.run(["git", "status"])'))
         self.assertIsNone(self.gate_code('x = "git log --oneline"'))
 
+        # non-Python falls back to the old regex refusal
+        broken = self.gate_code('this is not python: git commit -m x')
+        self.assertEqual(broken["action"], "block")
+        self.assertEqual(broken["message"], self.mod.EXEC_CODE_MSG)
+
     def test_t15_non_repo_allowed_and_git_dash_c_resolves(self):
         plain = tempfile.mkdtemp(prefix="plain-", dir=SCRATCH)
         self.assertIsNone(self.gate("git commit -m x", workdir=plain))
@@ -345,6 +350,181 @@ class SvGateTest(unittest.TestCase):
         blocked = self.gate("git -C %s commit -m x" % repo)
         self.assertEqual(blocked["action"], "block")
         self.assertIn("no active snapshot", blocked["message"])
+
+    # ------------------------------------------------------------------ v3.11 P1 gate correctness
+
+    def write(self, tool_name, args):
+        return self.mod.on_pre_tool_call(
+            tool_name=tool_name, args=args, session_id="20260101_000000_test",
+            task_id="t", turn_id="turn-1", tool_call_id="call-1")
+
+    def auto_records(self):
+        return [r for r in self.log_records() if r.get("result") == "auto-snapshot"]
+
+    def test_t16_first_write_file_auto_snapshots_and_second_write_does_not(self):
+        repo = make_repo()
+        state = self.state_file(repo)
+        self.assertFalse(os.path.exists(state))
+        target = os.path.join(repo, "a.py")
+        result = self.write("write_file", {"path": target, "content": A_MODIFIED})
+        self.assertIsNone(result, "auto-snapshot must never block the tool call")
+        self.assertTrue(os.path.isfile(state))
+        records = self.auto_records()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["repo"], os.path.realpath(repo))
+        self.assertEqual(records[0]["exit"], 0)
+        self.assertEqual(records[0]["via"], "write_file")
+        with open(state, encoding="utf-8") as fh:
+            before = fh.read()
+
+        self.assertIsNone(self.write("write_file", {"path": target, "content": A_MODIFIED + "\n"}))
+        self.assertIsNone(self.write("patch", {"path": target, "old_string": "return 1",
+                                              "new_string": "return 2"}))
+        self.assertEqual(len(self.auto_records()), 1, "a live snapshot must not be re-taken")
+        with open(state, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), before, "state must be untouched by later writes")
+
+    def test_t17_stale_head_archives_old_state_and_takes_a_fresh_snapshot(self):
+        repo = make_repo()
+        self.assertIsNone(self.write("write_file", {"path": os.path.join(repo, "a.py"),
+                                                   "content": A_MODIFIED}))
+        state = self.state_file(repo)
+        with open(state, encoding="utf-8") as fh:
+            old_head = json.load(fh)["head"]
+        with open(os.path.join(repo, "a.py"), "a", encoding="utf-8") as fh:
+            fh.write("\ndef g():\n    return 2\n")
+        self.assertEqual(run(["git", "add", "-A"], cwd=repo).returncode, 0)
+        self.assertEqual(run(["git", "commit", "-qm", "second"], cwd=repo).returncode, 0)
+        new_head = run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+        self.assertNotEqual(old_head, new_head)
+
+        self.assertIsNone(self.write("write_file", {"path": os.path.join(repo, "a.py"),
+                                                   "content": A_MODIFIED}))
+        records = self.auto_records()
+        self.assertEqual(len(records), 2)
+        self.assertTrue(records[-1]["archived"])
+        archived = self.archived(repo)
+        self.assertEqual(len(archived), 1)
+        with open(archived[0], encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["head"], old_head)
+        with open(state, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["head"], new_head)
+
+    def test_t18_auto_snapshot_failure_allows_the_write_and_is_logged(self):
+        repo = make_repo()
+        with open(os.path.join(repo, "a.py"), "w", encoding="utf-8") as fh:
+            fh.write(A_MODIFIED)
+        broken = os.path.join(self.tmp, "failing_harness.py")
+        with open(broken, "w", encoding="utf-8") as fh:
+            fh.write("import sys\nsys.exit(7)\n")
+        os.environ["SV_GATE_HARNESS"] = broken
+        self.assertIsNone(self.write("write_file", {"path": os.path.join(repo, "a.py"),
+                                                   "content": A_MODIFIED}))
+        records = self.auto_records()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["exit"], 7)
+        self.assertFalse(os.path.exists(self.state_file(repo)))
+
+    def test_t19_terminal_write_auto_snapshots(self):
+        repo = make_repo()
+        result = self.gate("cd %s && echo x > note.txt" % repo)
+        self.assertIsNone(result)
+        self.assertTrue(os.path.isfile(self.state_file(repo)))
+        self.assertEqual(self.auto_records()[-1]["via"], "terminal")
+        self.assertEqual(len(self.auto_records()), 1)
+        self.assertIsNone(self.gate("cd %s && echo y >> note.txt" % repo))
+        self.assertEqual(len(self.auto_records()), 1, "second write must not re-snapshot")
+
+    def test_t20_late_snapshot_fails_check_and_rebase_pre_exempts(self):
+        repo = make_repo()
+        with open(os.path.join(repo, "a.py"), "w", encoding="utf-8") as fh:
+            fh.write(A_MODIFIED)
+        self.assertEqual(self.harness(repo, "snapshot").returncode, 0)
+        with open(os.path.join(repo, "test_acceptance.py"), "w", encoding="utf-8") as fh:
+            fh.write(ACCEPTANCE)
+        self.assertEqual(self.harness(repo, "lock", "test_acceptance.py").returncode, 0)
+        self.assertEqual(run(["git", "add", "a.py"], cwd=repo).returncode, 0)
+        chk = self.harness(repo, "check", "--json")
+        self.assertEqual(chk.returncode, 1)
+        report = json.loads(chk.stdout)
+        self.assertIn("late_snapshot", report["failed"])
+        reason = report["checks"]["late_snapshot"].get("reason") or ""
+        self.assertIn("改動之後", reason)
+        self.assertIn("a.py", reason)
+
+        repo2 = make_repo()
+        self.assertEqual(self.harness(repo2, "snapshot").returncode, 0)
+        with open(os.path.join(repo2, "a.py"), "w", encoding="utf-8") as fh:
+            fh.write(A_MODIFIED)
+        self.assertEqual(self.harness(repo2, "snapshot", "--rebase-pre").returncode, 0)
+        with open(os.path.join(repo2, "test_acceptance.py"), "w", encoding="utf-8") as fh:
+            fh.write(ACCEPTANCE)
+        self.assertEqual(self.harness(repo2, "lock", "test_acceptance.py").returncode, 0)
+        self.assertEqual(run(["git", "add", "a.py"], cwd=repo2).returncode, 0)
+        chk2 = self.harness(repo2, "check", "--json")
+        self.assertEqual(chk2.returncode, 0, chk2.stdout)
+        report2 = json.loads(chk2.stdout)
+        self.assertEqual(report2["checks"]["late_snapshot"]["status"], "pass")
+
+        repo3 = make_repo()
+        with open(os.path.join(repo3, "a.py"), "w", encoding="utf-8") as fh:
+            fh.write(A_MODIFIED)
+        self.assertEqual(self.harness(repo3, "snapshot").returncode, 0)
+        with open(os.path.join(repo3, "test_acceptance.py"), "w", encoding="utf-8") as fh:
+            fh.write(ACCEPTANCE)
+        self.assertEqual(self.harness(repo3, "lock", "test_acceptance.py").returncode, 0)
+        chk3 = self.harness(repo3, "check", "--json")
+        self.assertEqual(chk3.returncode, 0, chk3.stdout)
+        report3 = json.loads(chk3.stdout)
+        self.assertEqual(report3["checks"]["late_snapshot"]["status"], "pass")
+
+    def test_t21_execute_code_docstring_allowed_and_terminal_literal_runs_gate(self):
+        docstring_only = 'def f():\n    """git commit -m x"""\n    return 1\n'
+        self.assertIsNone(self.gate_code(docstring_only))
+        self.assertEqual(self.log_records(), [])
+
+        repo = make_repo()
+        code = ('from hermes_tools import terminal\n'
+                'terminal(command="cd %s && git commit -m x")\n' % repo)
+        blocked = self.gate_code(code)
+        self.assertEqual(blocked["action"], "block")
+        self.assertIn("no active snapshot", blocked["message"])
+        self.assertIn("python3", blocked["message"])
+        self.assertIn("snapshot", blocked["message"])
+        self.assertIn("lock", blocked["message"])
+        self.assertIn("check", blocked["message"])
+        self.assertIn("[sv-skip:", blocked["message"])
+        self.assertEqual(self.log_records()[-1]["via"], "execute_code")
+        self.assertEqual(self.log_records()[-1]["reason"], "no active snapshot")
+
+        repo2 = make_repo()
+        self.snapshot_lock_check(repo2)
+        code2 = ('from hermes_tools import terminal\n'
+                 'terminal(command="cd %s && git commit -m x")\n' % repo2)
+        self.assertIsNone(self.gate_code(code2))
+        self.assertEqual(self.log_records()[-1]["result"], "pass")
+        self.assertEqual(self.log_records()[-1]["via"], "execute_code")
+
+    def test_t22_timeout_below_hook_budget_and_docs(self):
+        self.assertEqual(self.mod.CHECK_TIMEOUT, 25)
+        self.assertLess(self.mod.CHECK_TIMEOUT, 30)
+        with open(os.path.join(PLUGIN_DIR, "README.md"), encoding="utf-8") as fh:
+            readme = fh.read()
+        self.assertIn("hook_callback_timeout", readme)
+        self.assertIn("CHECK_TIMEOUT", readme)
+
+    def test_t23_lint_disable_hit_carries_the_fix_hint(self):
+        repo = make_repo()
+        self.assertEqual(self.harness(repo, "snapshot").returncode, 0)
+        with open(os.path.join(repo, "a.py"), "a", encoding="utf-8") as fh:
+            fh.write("x = 1  # " + "noqa: E402\n")
+        chk = self.harness(repo, "check", "--json")
+        report = json.loads(chk.stdout)
+        hits = report["checks"]["scan_added"]["hits"]
+        lint = [h for h in hits if h["rule"] == "lint-disable"]
+        self.assertEqual(len(lint), 1)
+        self.assertIn("sys.path.insert", lint[0].get("hint") or "")
+        self.assertIn("noqa", lint[0].get("hint") or "")
 
 
 if __name__ == "__main__":

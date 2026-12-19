@@ -24,18 +24,31 @@ Snapshot lifecycle — one snapshot covers exactly one commit:
 
 After a verified commit the snapshot no longer matches HEAD, so the next task must snapshot again.
 
+Auto-snapshot: before a `write_file` / `patch` (or a `terminal` command that writes: `>`, `sed -i`, `tee`,
+`cp`, `mv`, `rm`, `git apply/checkout/restore/stash`) lands in a repo with no valid snapshot (missing state,
+unreadable state, or `head != HEAD`), the gate archives the old state (never deletes it), runs
+`run.py snapshot`, and logs `result: "auto-snapshot"`. The tool call is never blocked; a failed or timed-out
+snapshot is logged with its exit code and the call still proceeds. Repeated writes with a live snapshot do
+nothing.
+
 Escape hatches:
 
 - `[sv-skip: <reason>]` anywhere in the command — allowed, logged. An empty reason is blocked.
 - `$HERMES_HOME/sv-gate.json` → `{"exempt_repos": ["/abs/path", ...]}` — allowed, logged.
 
-`execute_code` is covered too: code matching `\bgit\b[^\n]*\bcommit\b` is blocked with
-"run git commit through the terminal tool so it can be verified" (a `[sv-skip: reason]` inside the
-code still allows and logs it).
+`execute_code` is covered by parsing the Python with `ast`: every string literal (docstrings excluded) and
+string list/tuple (e.g. `subprocess.run(["git", "commit", ...])`) is fed to the same command parser, and only a
+real `git commit` runs the real commit gate whatever repo the string names. A docstring or prose string naming
+`git commit` is allowed. Non-Python code that `ast` cannot parse falls back to the old regex blanket refusal
+("run git commit through the terminal tool"); a `[sv-skip: reason]` in the code still allows and logs it.
+
+Every blocked commit message includes the next-step commands (`snapshot` → `lock` → `check`) and the
+`[sv-skip: <reason>]` escape. Lint-disable scan hits carry a hint (put `sys.path.insert(...)` before the imports
+so `# noqa: E402` is not needed).
 
 Every internal error blocks (fail closed). Each verdict appends one JSON line to
 `$HERMES_HOME/logs/sv-gate.jsonl`: `{ts, session_id, repo, command, result, via, reason?, old_head?,
-current_head?, exit?, ms?}`.
+current_head?, exit?, ms?, archived?}`.
 
 ## Part B — data-answer label (`transform_llm_output`)
 
@@ -60,6 +73,13 @@ Streams the command's output untouched and exits with its exit code. Exit 0 appe
 `{ts, session_id: $HERMES_SESSION_ID, cmd, exit}` to `$HERMES_HOME/cache/sv-gate/receipts.jsonl`.
 `session_id` is the same value the gateway passes to hooks (both come from `agent.session_id`,
 which `gateway.session_context.set_current_session_id` also exports as `HERMES_SESSION_ID`).
+
+## Timeout
+
+`CHECK_TIMEOUT = 25` seconds is the budget for the harness `check` (and auto-`snapshot`) subprocess. Hermes bounds
+`pre_tool_call` hooks by `plugins.hook_callback_timeout` (default **30 s**) and fails closed when a callback
+exceeds it, so keep `CHECK_TIMEOUT` below that hook timeout — if you raise the hook timeout, raise `CHECK_TIMEOUT`
+with it (e.g. set `plugins.hook_callback_timeout: 60` in `config.yaml` before raising `CHECK_TIMEOUT`).
 
 ## Install
 

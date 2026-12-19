@@ -23,6 +23,7 @@ No third-party packages; stdlib only.
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import os
@@ -45,8 +46,8 @@ DEFAULT_CONFIG = os.path.join(_HOME, "sv-gate.json")
 UNRESOLVED_MSG = "sv-gate: cannot tell which repo; re-run with workdir=<repo> or git -C <repo>"
 EMPTY_SKIP_MSG = ("sv-gate: BLOCKED — [sv-skip: ] needs a reason; use [sv-skip: <why this commit "
                   "skips the scientific-verification gate>].")
-RUN_HINT = ("Run: python3 %s snapshot → write acceptance → run.py lock <files> → run.py check. "
-            "Or add [sv-skip: reason].")
+NEXT_STEPS = ("Next: python3 %s snapshot → write acceptance → python3 %s lock <files> → "
+              "python3 %s check. Or add [sv-skip: <reason>] to the command.")
 EXEC_CODE_MSG = "sv-gate: run git commit through the terminal tool so it can be verified."
 
 SQL_MARKER = "\n\n（未經驗證：本回覆含 SQL／數據結論，但今次未有驗證收據。）"
@@ -56,7 +57,9 @@ GATED_SUBS = ("commit",)
 
 STATE_REL = os.path.join(".agents", "scratch", "sv-state.json")
 
-CHECK_TIMEOUT = 240          # brief: harness check gets 240 s
+# Must stay below Hermes' plugins.hook_callback_timeout (default 30 s) so the hook's
+# "blocked on timeout" verdict never races our own timeout message.
+CHECK_TIMEOUT = 25
 RECEIPT_FALLBACK_SECONDS = 2 * 60 * 60
 
 # ----------------------------------------------------------------------------- env / paths
@@ -82,22 +85,24 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+def _next_steps() -> str:
+    h = _harness_path()
+    return NEXT_STEPS % (h, h, h)
+
+
 def _no_snapshot_msg() -> str:
-    return ("sv-gate: no active snapshot for this task. Start with: python3 %s snapshot → write "
-            "acceptance → run.py lock <files> → run.py check." % _harness_path())
+    return "sv-gate: no active snapshot for this task. " + _next_steps()
 
 
 def _stale_msg(old_head: str) -> str:
     shown = (old_head or "")[:12] or "(unknown)"
-    return ("sv-gate: the snapshot belongs to an earlier commit (%s); it has been archived. Start "
-            "this task with run.py snapshot → write acceptance → run.py lock <files> → run.py check."
-            % shown)
+    return ("sv-gate: the snapshot belongs to an earlier commit (%s); it has been archived. " % shown
+            + _next_steps())
 
 
 def _unreadable_msg(repo: str) -> str:
     return ("sv-gate: BLOCKED — %s is unreadable JSON, so the snapshot cannot be verified (fail "
-            "closed; the file was left in place). Start this task with run.py snapshot."
-            % os.path.join(repo, STATE_REL))
+            "closed; the file was left in place). " % os.path.join(repo, STATE_REL) + _next_steps())
 
 
 def _append_jsonl(path: str, record: dict) -> None:
@@ -356,15 +361,26 @@ def _fail_lines(report: dict) -> list:
                   if isinstance(value, dict) and value.get("status") == "fail"]
     lines = []
     for name in failed:
-        check = checks.get(name) if isinstance(checks.get(name), dict) else {}
+        check = checks.get(name)
+        if not isinstance(check, dict):
+            check = {}
         reason = check.get("reason")
-        if not reason and check.get("hits"):
-            hits = check["hits"][:5]
-            reason = "%d hit(s): %s" % (len(check["hits"]), ", ".join(
-                "%s:%s" % (hit.get("path"), hit.get("line")) for hit in hits if isinstance(hit, dict)))
-        if not reason and check.get("mismatch"):
+        hits = check.get("hits") if isinstance(check.get("hits"), list) else []
+        if not reason and hits:
+            reason = "%d hit(s): %s" % (len(hits), ", ".join(
+                "%s:%s" % (hit.get("path"), hit.get("line")) for hit in hits[:5] if isinstance(hit, dict)))
+            hint = next((hit.get("hint") for hit in hits
+                         if isinstance(hit, dict) and hit.get("hint")), None)
+            if hint:
+                reason += " — hint: %s" % hint
+        violations = check.get("violations") if isinstance(check.get("violations"), list) else []
+        if not reason and violations:
+            reason = "%d late path(s): %s" % (len(violations), ", ".join(
+                str(item.get("path")) for item in violations[:5] if isinstance(item, dict)))
+        mismatch = check.get("mismatch") if isinstance(check.get("mismatch"), list) else []
+        if not reason and mismatch:
             reason = "LOCK mismatch: " + ", ".join(
-                str(item.get("path")) for item in check["mismatch"][:5] if isinstance(item, dict))
+                str(item.get("path")) for item in mismatch[:5] if isinstance(item, dict))
         lines.append("FAIL %s: %s" % (name, reason or "(no reason in report)"))
     return lines
 
@@ -381,19 +397,142 @@ def _block_message(repo: str, code, elapsed: float, lines: list) -> str:
     parts = [header]
     if lines:
         parts.append("\n".join(lines))
-    parts.append(RUN_HINT % _harness_path())
+    parts.append(_next_steps())
     return "\n\n".join(parts)
+
+
+# ----------------------------------------------------------------------------- auto-snapshot
+
+_WRITE_TOOLS = ("write_file", "patch")
+_WRITE_CMDS = {"tee", "cp", "mv", "rm"}
+_GIT_WRITE_SUBS = {"apply", "checkout", "restore", "stash"}
+_WRITE_REDIRECT_RE = re.compile(r"(?<![<>=&-])>>?(?![&])")
+
+
+def _is_write_segment(toks: list, segment: str) -> bool:
+    if _WRITE_REDIRECT_RE.search(segment):
+        return True
+    if not toks:
+        return False
+    base = os.path.basename(toks[0])
+    if base in _WRITE_CMDS:
+        return True
+    if base == "sed":
+        for tok in toks[1:]:
+            if tok == "--in-place" or tok.startswith("--in-place="):
+                return True
+            if tok.startswith("-") and not tok.startswith("--") and "i" in tok[1:]:
+                return True
+        return False
+    if base in ("git", "git.exe"):
+        found = _git_invocation(toks)
+        return bool(found and found[0] in _GIT_WRITE_SUBS)
+    return False
+
+
+def _is_write_command(command: str) -> bool:
+    return any(_is_write_segment(_tokens(segment), segment) for segment in _segments(command))
+
+
+def _write_repo(command: str, args: dict):
+    raw_workdir = args.get("workdir")
+    workdir = raw_workdir.strip() if isinstance(raw_workdir, str) and raw_workdir.strip() else ""
+    base = os.path.abspath(os.path.expanduser(workdir)) if workdir else os.getcwd()
+    cd_dir = None
+    for segment in _segments(command):
+        toks = _tokens(segment)
+        if not toks:
+            continue
+        if toks[0] in ("cd", "pushd") and len(toks) > 1:
+            cd_dir = toks[1]
+            continue
+        if not _is_write_segment(toks, segment):
+            continue
+        found = _git_invocation(toks)
+        if found and found[0] in _GIT_WRITE_SUBS:
+            repo_dir, _ = _resolve_dir({"dash_c": found[1], "cd": cd_dir}, args)
+        elif cd_dir:
+            repo_dir = _abs(cd_dir, base)
+        elif workdir:
+            repo_dir = os.path.abspath(os.path.expanduser(workdir))
+        else:
+            repo_dir = None
+        if repo_dir:
+            top = _toplevel(repo_dir)
+            if top:
+                return top
+    return None
+
+
+def _repo_for_path(path: str, args: dict):
+    raw = os.path.expanduser(path.strip())
+    if not os.path.isabs(raw):
+        workdir = args.get("workdir")
+        base = workdir if isinstance(workdir, str) and workdir.strip() else os.getcwd()
+        raw = os.path.join(os.path.expanduser(base), raw)
+    cur = os.path.abspath(raw)
+    if not os.path.isdir(cur):
+        cur = os.path.dirname(cur)
+    while cur and not os.path.isdir(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return _toplevel(cur) if os.path.isdir(cur) else None
+
+
+def _auto_snapshot(repo: str, session_id: str, tool_name: str) -> None:
+    """Take a fresh snapshot before the first write; never blocks and never raises."""
+    try:
+        status, state = _read_state(repo)
+        current = _current_head(repo)
+        if status == "ok" and current and state["head"].strip() == current:
+            return
+        archived = None
+        if os.path.isfile(_state_path(repo)):
+            archived = _archive_state(repo)
+        code, note = "error", ""
+        try:
+            proc = subprocess.run(
+                [sys.executable, _harness_path(), "snapshot"], cwd=repo, capture_output=True,
+                text=True, timeout=CHECK_TIMEOUT, env=_subprocess_env(),
+            )
+            code = proc.returncode
+            if proc.returncode != 0:
+                note = (proc.stderr or proc.stdout or "").strip()[:300]
+        except subprocess.TimeoutExpired:
+            code = "timeout"
+            note = "snapshot timed out after %ss" % CHECK_TIMEOUT
+        except Exception as exc:
+            note = "%s: %s" % (type(exc).__name__, exc)
+        record = {"ts": _now_iso(), "session_id": session_id, "repo": repo,
+                  "result": "auto-snapshot", "via": tool_name, "exit": code,
+                  "archived": archived, "head": current}
+        if note:
+            record["error"] = note
+        _append_jsonl(_log_path(), record)
+    except Exception as exc:
+        logger.warning("sv-gate: auto-snapshot failed (%s: %s)", type(exc).__name__, exc)
+        _append_jsonl(_log_path(), {
+            "ts": _now_iso(), "session_id": session_id, "repo": repo, "result": "auto-snapshot",
+            "via": tool_name, "exit": "error", "error": "%s: %s" % (type(exc).__name__, exc),
+        })
 
 
 # ----------------------------------------------------------------------------- Part A hook
 
 
-def _gate_terminal(command: str, args: dict, session_id: str):
+def _gate_terminal(command: str, args: dict, session_id: str, via=None):
     for call in _git_calls(command):
         if call["sub"] not in GATED_SUBS:
             continue
         repo_dir, source = _resolve_dir(call, args)
+        source = via or source
         if repo_dir is None:
+            _append_jsonl(_log_path(), {
+                "ts": _now_iso(), "session_id": session_id, "command": command,
+                "result": "blocked", "reason": "cannot resolve repo", "via": source,
+            })
             return {"action": "block", "message": UNRESOLVED_MSG}
         repo = _toplevel(repo_dir)
         if repo is None:  # not a git repository: nothing to gate
@@ -465,8 +604,40 @@ def _gate_terminal(command: str, args: dict, session_id: str):
     return None
 
 
-def _gate_execute_code(code: str, session_id: str):
-    """A commit written inside execute_code never reaches the terminal gate: refuse it."""
+def _docstring_ids(tree) -> set:
+    ids = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            body = getattr(node, "body", None)
+            if (body and isinstance(body[0], ast.Expr)
+                    and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)):
+                ids.add(id(body[0].value))
+    return ids
+
+
+def _literal_commands(code: str) -> list:
+    tree = ast.parse(code)
+    skip = _docstring_ids(tree)
+    out = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in skip:
+            out.append(node.value)
+        elif isinstance(node, (ast.List, ast.Tuple)):
+            parts = []
+            for elt in node.elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and id(elt) not in skip:
+                    parts.append(elt.value)
+                else:
+                    parts = None
+                    break
+            if parts:
+                out.append(" ".join(parts))
+    return out
+
+
+def _gate_execute_code_regex(code: str, session_id: str):
+    """Fallback when the code is not parseable Python: the old text match, blanket refusal."""
     match = _EXEC_CODE_GIT_COMMIT_RE.search(code)
     if match is None:
         return None
@@ -490,18 +661,65 @@ def _gate_execute_code(code: str, session_id: str):
     return {"action": "block", "message": EXEC_CODE_MSG}
 
 
+def _gate_execute_code(code: str, session_id: str, args=None):
+    """Parse Python string literals, then run the real gate only for commands that really commit."""
+    args = args if isinstance(args, dict) else {}
+    try:
+        literals = _literal_commands(code)
+    except (SyntaxError, ValueError):
+        return _gate_execute_code_regex(code, session_id)
+    commands = []
+    for literal in literals:
+        if any(call["sub"] in GATED_SUBS for call in _git_calls(literal)):
+            commands.append(literal)
+    if not commands:
+        return None
+    reason = _skip_reason(code)
+    if reason == "":
+        _append_jsonl(_log_path(), {
+            "ts": _now_iso(), "session_id": session_id, "command": code[:400],
+            "result": "blocked", "reason": "empty skip marker", "via": "execute_code",
+        })
+        return {"action": "block", "message": EMPTY_SKIP_MSG}
+    if reason:
+        _append_jsonl(_log_path(), {
+            "ts": _now_iso(), "session_id": session_id, "command": code[:400],
+            "reason": reason, "result": "skip", "via": "execute_code",
+        })
+        return None
+    for command in commands:
+        result = _gate_terminal(command, args, session_id, via="execute_code")
+        if result is not None:
+            return result
+    return None
+
+
 def _gate(tool_name: str, args, session_id: str):
     if not isinstance(args, dict):
         return None
     if tool_name == "execute_code":
         code = args.get("code")
-        return _gate_execute_code(code, session_id) if isinstance(code, str) else None
+        return _gate_execute_code(code, session_id, args) if isinstance(code, str) else None
+    if tool_name in _WRITE_TOOLS:
+        path = args.get("path")
+        if isinstance(path, str) and path.strip():
+            repo = _repo_for_path(path, args)
+            if repo:
+                _auto_snapshot(repo, session_id, tool_name)
+        return None
     if tool_name != "terminal":
         return None
     command = args.get("command")
-    if not isinstance(command, str) or "git" not in command:
+    if not isinstance(command, str):
         return None
-    return _gate_terminal(command, args, session_id)
+    calls = _git_calls(command) if "git" in command else []
+    if any(call["sub"] in GATED_SUBS for call in calls):
+        return _gate_terminal(command, args, session_id)
+    if _is_write_command(command):
+        repo = _write_repo(command, args)
+        if repo:
+            _auto_snapshot(repo, session_id, tool_name)
+    return None
 
 
 def _fail_closed(exc: Exception, tool_name: str, args, session_id: str) -> dict:

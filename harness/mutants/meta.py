@@ -119,7 +119,7 @@ MUTANTS = [
          old="136 frozen cases, 96 planted defects and 40 clean controls",
          new="136 frozen cases, many planted defects and 40 clean controls"),
     dict(id="M44", file="README.md", why="v3.9 #3: the scenario total not raised when two scenarios were added",
-         old="then 90 end-to-end scenarios", new="then 89 end-to-end scenarios"),
+         old="then 98 end-to-end scenarios", new="then 96 end-to-end scenarios"),
     dict(id="M48", file="README.md", why="v3.9 #3: the per-origin split left behind when a case moves between origins",
          old="29 / 9 written while building", new="28 / 9 written while building"),
     dict(id="M45", file="../SKILL.md", why="v3.9 #3: SKILL.md's Not covered sentence loses a gap the harness still reports",

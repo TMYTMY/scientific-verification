@@ -23,7 +23,7 @@ Loading the skill never made an agent run the harness: across 23 loads in real u
 - Known gaps: commits via `ssh`, `docker exec` or a wrapper script bypass the hook; unfenced SQL is not labelled.
 
 No change to `SKILL.md` rules, `references/`, or the harness itself. Harness untouched:
-`selftest` 96/96, 0/40, 90/90 scenarios; `selftest --meta`: 48/48.
+`selftest` 96/96, 0/40, 98/98 scenarios; `selftest --meta`: 48/48.
 
 ## v3.9.1
 
