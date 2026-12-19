@@ -1,11 +1,9 @@
 name: sv-gate
 version: 1.1.0
-description: "Force the scientific-verification harness: block git commit until `run.py check` passes, and label SQL/data answers that carry no verification receipt."
+description: "Force the scientific-verification harness: block git commit until `run.py check` passes."
 author: "TMYTMY"
 license: MIT
-tags: [gate, scientific-verification, git, data-check, hook]
+tags: [gate, scientific-verification, git, hook]
 provides_tools: []
 provides_hooks:
   - pre_tool_call
-  - transform_llm_output
-  - pre_llm_call

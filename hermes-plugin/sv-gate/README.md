@@ -50,30 +50,6 @@ Every internal error blocks (fail closed). Each verdict appends one JSON line to
 `$HERMES_HOME/logs/sv-gate.jsonl`: `{ts, session_id, repo, command, result, via, reason?, old_head?,
 current_head?, exit?, ms?, archived?}`.
 
-## Part B — data-answer label (`transform_llm_output`)
-
-A reply containing a ```` ```sql ```` block (or `SELECT … FROM` inside any fenced block) gets
-this appended unless the session has a passing receipt from the current turn:
-
-```
-（未經驗證：本回覆含 SQL／數據結論，但今次未有驗證收據。）
-```
-
-Turn start comes from `pre_llm_call` (per session + turn id); without one the gate falls back to
-"receipts in the last 2 hours". The marker is never appended twice.
-
-## Receipts: `sv_run.py` (next to this README)
-
-```
-sv_run.py -- python3 -m unittest -v tests/test_sv_gate.py   # argv, no shell
-sv_run.py --shell "python3 harness/run.py check"            # through the shell
-```
-
-Streams the command's output untouched and exits with its exit code. Exit 0 appends
-`{ts, session_id: $HERMES_SESSION_ID, cmd, exit}` to `$HERMES_HOME/cache/sv-gate/receipts.jsonl`.
-`session_id` is the same value the gateway passes to hooks (both come from `agent.session_id`,
-which `gateway.session_context.set_current_session_id` also exports as `HERMES_SESSION_ID`).
-
 ## Timeout
 
 `CHECK_TIMEOUT = 25` seconds is the budget for the harness `check` (and auto-`snapshot`) subprocess. Hermes bounds
@@ -84,7 +60,7 @@ with it (e.g. set `plugins.hook_callback_timeout: 60` in `config.yaml` before ra
 ## Install
 
 Copy this directory to `$HERMES_HOME/plugins/sv-gate/`, add `sv-gate` to `plugins.enabled` in
-`config.yaml`, and reload the gateway. Optionally put `sv_run.py` on `PATH`.
+`config.yaml`, and reload the gateway.
 
 ## Env overrides
 
@@ -94,7 +70,6 @@ Copy this directory to `$HERMES_HOME/plugins/sv-gate/`, add `sv-gate` to `plugin
 | --- | --- |
 | `SV_GATE_HARNESS` | `$HERMES_HOME/skills/productivity/scientific-verification/harness/run.py` |
 | `SV_GATE_LOG` | `$HERMES_HOME/logs/sv-gate.jsonl` |
-| `SV_GATE_RECEIPTS` | `$HERMES_HOME/cache/sv-gate/receipts.jsonl` |
 | `SV_GATE_CONFIG` | `$HERMES_HOME/sv-gate.json` |
 
 ## Tests
@@ -109,5 +84,4 @@ harness (`$SV_GATE_TEST_HARNESS`, else `../../harness/run.py` inside the skill r
 installed skill).
 
 Known gaps: `ssh host git …`, `docker exec … git …` and a commit made inside a shell script still
-bypass the gate (`execute_code` is covered). Part B only recognises fenced SQL, so an unfenced
-query in prose is not labelled.
+bypass the gate (`execute_code` is covered).

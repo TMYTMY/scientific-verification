@@ -8,7 +8,6 @@ also proves the snapshot → acceptance → lock → check sequence the block me
 agent to follow actually passes.
 
   T1–T7   gating, skip marker, unresolvable repo, `git log`, "push is not gated"
-  T8–T10  data-answer label + sv_run.py receipts
   T11     two-task sequence: one snapshot covers exactly one commit
   T12     missing state blocks without running the harness
   T13     corrupt state blocks and is kept
@@ -23,7 +22,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
 PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -34,7 +32,6 @@ _CANDIDATES = [os.environ.get("SV_GATE_TEST_HARNESS") or "",
                os.path.join(PLUGIN_DIR, "..", "..", "harness", "run.py"),  # inside the skill repo
                os.path.join(_HOME, "skills", "productivity", "scientific-verification", "harness", "run.py")]
 HARNESS = next(os.path.abspath(c) for c in _CANDIDATES if c and os.path.isfile(c))
-SV_RUN = os.path.join(PLUGIN_DIR, "sv_run.py")
 STATE_REL = os.path.join(".agents", "scratch", "sv-state.json")
 
 A_ORIGINAL = "def f():\n    return 1\n"
@@ -62,7 +59,7 @@ pathlib.Path(%r).write_text("the harness was invoked\\n")
 sys.exit(99)
 '''
 
-ENV_KEYS = ("SV_GATE_LOG", "SV_GATE_RECEIPTS", "SV_GATE_CONFIG", "SV_GATE_HARNESS", "HERMES_SESSION_ID")
+ENV_KEYS = ("SV_GATE_LOG", "SV_GATE_CONFIG", "SV_GATE_HARNESS", "HERMES_SESSION_ID")
 
 
 def load_plugin():
@@ -95,11 +92,9 @@ class SvGateTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="t-", dir=SCRATCH)
         self.log = os.path.join(self.tmp, "sv-gate.jsonl")
-        self.receipts = os.path.join(self.tmp, "receipts.jsonl")
         self.config = os.path.join(self.tmp, "sv-gate.json")  # absent on purpose: no exemptions
         self.saved = {key: os.environ.get(key) for key in ENV_KEYS}
         os.environ["SV_GATE_LOG"] = self.log
-        os.environ["SV_GATE_RECEIPTS"] = self.receipts
         os.environ["SV_GATE_CONFIG"] = self.config
         os.environ.pop("SV_GATE_HARNESS", None)
         self.mod = load_plugin()
@@ -222,49 +217,6 @@ class SvGateTest(unittest.TestCase):
         self.assertEqual(blocked["action"], "block")
         self.assertTrue(os.path.exists(sentinel), "commit does run the harness")
         self.assertIn("99", blocked["message"])
-
-    # ------------------------------------------------------------------ Part B
-
-    def test_t8_sql_answer_without_receipt_gets_the_marker(self):
-        sid = "20260101_000000_sqltest"
-        answer = "數如下：\n\n```sql\nselect count(*) from daily_pv\n```\n\n共 10 行。"
-        result = self.mod.on_transform_llm_output(
-            response_text=answer, session_id=sid, model="m", platform="telegram", turn_id="turn-1")
-        self.assertEqual(result, answer + self.mod.SQL_MARKER)
-
-        # already marked → never double-appended
-        self.assertIsNone(self.mod.on_transform_llm_output(
-            response_text=result, session_id=sid, model="m", platform="telegram", turn_id="turn-1"))
-
-        # a passing receipt from sv_run.py clears it
-        env = dict(os.environ, HERMES_SESSION_ID=sid, SV_GATE_RECEIPTS=self.receipts)
-        proc = run([sys.executable, SV_RUN, "--", "true"], env=env)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        with open(self.receipts, encoding="utf-8") as fh:
-            receipt = json.loads(fh.readlines()[-1])
-        self.assertEqual(receipt["session_id"], sid)
-        self.assertEqual(receipt["exit"], 0)
-        self.assertIsNone(self.mod.on_transform_llm_output(
-            response_text=answer, session_id=sid, model="m", platform="telegram", turn_id="turn-1"))
-
-    def test_t9_plain_chat_text_is_untouched(self):
-        self.assertIsNone(self.mod.on_transform_llm_output(
-            response_text="好，我睇下個 dashboard 先。", session_id="20260101_000000_plain",
-            model="m", platform="telegram", turn_id="turn-1"))
-
-    def test_t10_a_new_turn_needs_a_fresh_receipt(self):
-        sid = "20260101_000000_turnscope"
-        answer = "```sql\nselect 1 from t\n```"
-        env = dict(os.environ, HERMES_SESSION_ID=sid, SV_GATE_RECEIPTS=self.receipts)
-        self.assertEqual(run([sys.executable, SV_RUN, "--", "true"], env=env).returncode, 0)
-        time.sleep(0.05)  # receipt strictly before the new turn
-        self.mod.on_pre_llm_call(session_id=sid, turn_id="turn-B")
-        self.assertEqual(
-            self.mod.on_transform_llm_output(response_text=answer, session_id=sid, turn_id="turn-B"),
-            answer + self.mod.SQL_MARKER)
-        self.assertEqual(run([sys.executable, SV_RUN, "--shell", "true"], env=env).returncode, 0)
-        self.assertIsNone(
-            self.mod.on_transform_llm_output(response_text=answer, session_id=sid, turn_id="turn-B"))
 
     # ------------------------------------------------------------------ v2 regressions
 

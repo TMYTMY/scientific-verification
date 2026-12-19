@@ -1,21 +1,15 @@
 """sv-gate — structural gate that forces the `scientific-verification` harness to run.
 
-Two independent halves, both fail closed where it matters:
-
-* Part A (``pre_tool_call``) blocks a real ``git commit`` unless this task has a live harness
-  snapshot that still matches HEAD and the harness ``check`` passes — or the repo is exempt /
-  the command carries an explicit ``[sv-skip: reason]``. One snapshot therefore covers exactly
-  one commit: a snapshot left over from an earlier commit is archived and blocks.
-  ``git push`` is not gated (the code it ships was gated at commit).
-* Part B (``transform_llm_output``) appends an unverified-data warning to a reply that contains
-  SQL / a data conclusion when the session has no passing receipt for this turn. Receipts are
-  written by ``sv_run.py`` (shipped next to this file; run the verification command through it).
+A ``pre_tool_call`` hook that blocks a real ``git commit`` unless this task has a live harness
+snapshot that still matches HEAD and the harness ``check`` passes — or the repo is exempt /
+the command carries an explicit ``[sv-skip: reason]``. One snapshot therefore covers exactly
+one commit: a snapshot left over from an earlier commit is archived and blocks.
+``git push`` is not gated (the code it ships was gated at commit).
 
 Everything is read at call time so tests can redirect paths with env vars:
 
     SV_GATE_HARNESS    harness entry point (default: the scientific-verification skill)
     SV_GATE_LOG        commit-gate log  (default $HERMES_HOME/logs/sv-gate.jsonl)
-    SV_GATE_RECEIPTS   receipt file     (default $HERMES_HOME/cache/sv-gate/receipts.jsonl)
     SV_GATE_CONFIG     exempt-repo list (default $HERMES_HOME/sv-gate.json, key ``exempt_repos``)
 
 No third-party packages; stdlib only.
@@ -31,7 +25,6 @@ import re
 import shlex
 import subprocess
 import sys
-import threading
 import time
 from datetime import datetime, timezone
 
@@ -40,7 +33,6 @@ logger = logging.getLogger("gateway.run")  # same sink the gateway plugins use
 _HOME = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
 DEFAULT_HARNESS = os.path.join(_HOME, "skills", "productivity", "scientific-verification", "harness", "run.py")
 DEFAULT_LOG = os.path.join(_HOME, "logs", "sv-gate.jsonl")
-DEFAULT_RECEIPTS = os.path.join(_HOME, "cache", "sv-gate", "receipts.jsonl")
 DEFAULT_CONFIG = os.path.join(_HOME, "sv-gate.json")
 
 UNRESOLVED_MSG = "sv-gate: cannot tell which repo; re-run with workdir=<repo> or git -C <repo>"
@@ -50,8 +42,6 @@ NEXT_STEPS = ("Next: python3 %s snapshot → write acceptance → python3 %s loc
               "python3 %s check. Or add [sv-skip: <reason>] to the command.")
 EXEC_CODE_MSG = "sv-gate: run git commit through the terminal tool so it can be verified."
 
-SQL_MARKER = "\n\n（未經驗證：本回覆含 SQL／數據結論，但今次未有驗證收據。）"
-
 # Only commits carry new code; push ships what the commit gate already approved.
 GATED_SUBS = ("commit",)
 
@@ -60,7 +50,6 @@ STATE_REL = os.path.join(".agents", "scratch", "sv-state.json")
 # Must stay below Hermes' plugins.hook_callback_timeout (default 30 s) so the hook's
 # "blocked on timeout" verdict never races our own timeout message.
 CHECK_TIMEOUT = 25
-RECEIPT_FALLBACK_SECONDS = 2 * 60 * 60
 
 # ----------------------------------------------------------------------------- env / paths
 
@@ -72,9 +61,6 @@ def _harness_path() -> str:
 def _log_path() -> str:
     return os.environ.get("SV_GATE_LOG") or DEFAULT_LOG
 
-
-def _receipts_path() -> str:
-    return os.environ.get("SV_GATE_RECEIPTS") or DEFAULT_RECEIPTS
 
 
 def _config_path() -> str:
@@ -743,114 +729,9 @@ def on_pre_tool_call(tool_name: str = "", args=None, session_id: str = "", **_kw
         return _fail_closed(exc, tool_name, args, session_id or "")
 
 
-# ----------------------------------------------------------------------------- Part B state
-
-_turn_lock = threading.Lock()
-_turn_starts: dict = {}  # session_id -> (turn_id, epoch_seconds)
-
-
-def on_pre_llm_call(session_id: str = "", turn_id: str = "", **_kwargs):
-    """Remember when this session's current turn started (used to scope receipts)."""
-    if not session_id:
-        return None
-    with _turn_lock:
-        prev = _turn_starts.get(session_id)
-        if prev is None or (turn_id and prev[0] != turn_id):
-            _turn_starts[session_id] = (str(turn_id or ""), time.time())
-            if len(_turn_starts) > 512:  # keep the dict bounded in a long-lived gateway
-                oldest = min(_turn_starts, key=lambda key: _turn_starts[key][1])
-                if oldest != session_id:
-                    _turn_starts.pop(oldest, None)
-    return None
-
-
-def _turn_start(session_id: str):
-    with _turn_lock:
-        entry = _turn_starts.get(session_id)
-    return entry[1] if entry else None
-
-
-def _parse_ts(value):
-    if isinstance(value, (int, float)):
-        return float(value)
-    if not isinstance(value, str) or not value.strip():
-        return None
-    text = value.strip()
-    try:
-        return float(text)
-    except ValueError:
-        pass
-    try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None
-
-
-def _has_receipt(session_id: str, since: float) -> bool:
-    try:
-        with open(_receipts_path(), encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    record = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(record, dict):
-                    continue
-                if str(record.get("session_id") or "") != session_id:
-                    continue
-                ts = _parse_ts(record.get("ts"))
-                if ts is not None and ts >= since and int(record.get("exit", 0) or 0) == 0:
-                    return True
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return False
-    return False
-
-
-_FENCE_RE = re.compile(r"```([^\n`]*)\n(.*?)```", re.S)
-_SQL_RE = re.compile(r"(?is)\bselect\b.+?\bfrom\b")
-
-
-def has_sql_answer(text: str) -> bool:
-    """True when the reply carries a ```sql block, or SELECT … FROM inside any fenced block."""
-    for match in _FENCE_RE.finditer(text):
-        lang = match.group(1).strip().lower().split()
-        if lang and lang[0] == "sql":
-            return True
-        if _SQL_RE.search(match.group(2)):
-            return True
-    return False
-
-
-def on_transform_llm_output(response_text: str = "", session_id: str = "", **_kwargs):
-    """Append the unverified-data warning to a SQL/data answer with no receipt this turn."""
-    try:
-        if not isinstance(response_text, str) or not response_text.strip():
-            return None
-        if SQL_MARKER.strip() in response_text:
-            return None
-        if not has_sql_answer(response_text):
-            return None
-        since = _turn_start(session_id or "")
-        if since is None:
-            since = time.time() - RECEIPT_FALLBACK_SECONDS
-        if _has_receipt(session_id or "", since):
-            return None
-        return response_text + SQL_MARKER
-    except Exception:  # noqa: BLE001 - never break a reply over a label
-        logger.warning("sv-gate: transform_llm_output failed (reply unchanged)", exc_info=True)
-        return None
-
-
 # ----------------------------------------------------------------------------- registration
 
 
 def register(ctx) -> None:
     ctx.register_hook("pre_tool_call", on_pre_tool_call)
-    ctx.register_hook("transform_llm_output", on_transform_llm_output)
-    ctx.register_hook("pre_llm_call", on_pre_llm_call)
-    logger.info("sv-gate: hooks registered (pre_tool_call, transform_llm_output, pre_llm_call)")
+    logger.info("sv-gate: hooks registered (pre_tool_call)")
