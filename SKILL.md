@@ -1,162 +1,130 @@
 ---
 name: scientific-verification
-description: "Use when a code or data deliverable must be proven correct before it is called done: falsify, lock, replay."
+description: "Use when a code or data deliverable must be proven correct before it is called done: falsify, lock, replay. Skip: 即時查數／探索性 SQL."
 version: 3.10.0
 author: "TMYTMY"
 license: MIT
 platforms: [linux, macos, windows]
 metadata:
   hermes:
-    tags: [verification, coding-gate, data-verification, anti-hallucination, falsifiability, property-based-testing, reconciliation, hitl-reduction]
+    tags: [verification, falsifiability, reconciliation, hitl-reduction]
     category: productivity
 ---
 
 # Scientific Verification Gate v3.10.0
 
-Prove code, data, and reports correct via falsifiable experiments, invariants, and determinism. Four pillars: **falsify first, orthogonal redundancy, invariants, hermetic replay**. Shared rules here; machine-decidable checks in [harness/](./harness/README.md) (run, never re-type).
+Prove code/data/reports correct via falsifiable experiments, invariants, and determinism. Pillars: **falsify first, orthogonal redundancy, invariants, hermetic replay**. Machine-decidable checks in [harness/](./harness/README.md) (run, never re-type).
 
-## The harness (run it; do not re-implement it)
+## The harness (run it; never re-implement)
 
-`<skill>` = directory holding this file. Run from project directory; Python 3.8+, stdlib only.
+`<skill>` = dir of this file; run from project dir; Python 3.8+, stdlib only. `sv-gate` plugin snapshots automatically; `lock` + `check` still required before commit.
 
-| When | Command | Checks |
-|---|---|---|
-| Before touching anything | `python <skill>/harness/run.py snapshot` | `BASE`, `PRE_STATUS`, `PRE_HASHES`, scratch exclude, manifest state; refuses to overwrite (`--force` logs the discarded LOCK in `lock_history`; `--rebase-pre` after a human edited during a wait) |
-| After Gate 0A pre-lock proof | `python <skill>/harness/run.py lock <acceptance files...>` | `LOCK` digest for Task Card; auto-adds `conftest.py` / runner config |
-| Before delivery & after each self-heal round | `python <skill>/harness/run.py check` | `LOCK` (missing = fail unless `--tier3`), `PRE_HASHES`, blast radius, anti-cheat scans, manifest/templates; `--base` must equal snapshot `BASE` |
-
-Exit `0` = pass, `1` = fail, `2` = usage/env error (`--json` for JSON). Done means `run.py check` exits `0`, or every remaining hit is listed one by one with its reason in the Task Card Evidence line; unexplained = not done. **Not covered**: Gate 1 path independence, Gate 2 invariant choice, Gate 0B mutation, dependency walk, metric definitions, HITL decisions, regex heuristics. Benchmarks: [BACKTEST.md](./harness/BACKTEST.md). Without the harness, follow [references/manual-fallback.md](./references/manual-fallback.md) and write `"anti-cheat scans not run"` in the report.
-
-## Load routing (read this first)
-
-| Task type | Extra detail to load |
+| When | Command |
 |---|---|
-| **Pure code** (features, bugfixes, refactors, perf, API, UI, CLI, scripts) | [references/coding.md](./references/coding.md) |
-| **Pure data** (reports, sheets, dashboards, SQL, reconciliation, metric audits) | [references/data.md](./references/data.md) |
-| **Mixed** (DAG/ETL/pipelines, export/reconciliation scripts, report generators, SQL builders) | **read both** ([coding.md](./references/coding.md) + [data.md](./references/data.md)) |
-| **Tier 3** (pure styling, copy config, throwaway probes) | nothing extra |
-| **A self-healing round failed** | [references/self-healing.md](./references/self-healing.md) |
+| Before touch | `python <skill>/harness/run.py snapshot` — `BASE`/`PRE_STATUS`/`PRE_HASHES`, scratch exclude, manifest; refuses overwrite (`--force`, `--rebase-pre`) |
+| After Gate 0A proof | `python <skill>/harness/run.py lock <files...>` — `LOCK` digest |
+| Before delivery & each self-heal round | `python <skill>/harness/run.py check` — `LOCK` (missing = fail unless `--tier3`), `PRE_HASHES`, blast radius, scans, manifest; `--base` must equal `BASE` |
 
-**Org / project conventions (read first):**
-- Use a matching `.agents/verification-templates/` entry with `Approved-by != TODO`, tracked and clean before the task, as `[template:name]` without asking (`run.py check` fails if any template changes in-task).
-- Load any installed `*-conventions` skill (timezone, table names, architecture, terminology); it overrides generic defaults.
-- Keep this file and `references/` generic: no company data, real cases, or internal paths (those belong in project templates).
+Exit `0` pass, `1` fail, `2` usage/env (`--json`). Done: `check` exit `0`, or every hit + reason in Task Card Evidence; unexplained = not done. **Not covered**: Gate 1 path independence, Gate 2 invariant choice, Gate 0B mutation, dependency walk, metric definitions, HITL decisions, regex heuristics. No harness: [references/manual-fallback.md](./references/manual-fallback.md), write `"anti-cheat scans not run"`.
+
+## Load routing
+
+- **Pure code** → [coding.md](./references/coding.md); **pure data** → [data.md](./references/data.md); **mixed** (DAG/ETL, export/SQL generators) → **both**.
+- **Tier 3** → nothing extra; **self-healing round failed** → [self-healing.md](./references/self-healing.md); **Windows / PowerShell 5.1** → [windows.md](./references/windows.md).
+- **Conventions**: approved (`Approved-by != TODO`), tracked, clean template entry → `[template:name]` (`check` fails on in-task change); `*-conventions` skills override defaults; keep files generic (no company data/real cases/internal paths).
 
 ## When to Use
 
-- Any coding, data, or mixed deliverable about to be called "done": features, bugfixes, refactors, perf, scripts, API/UI, reports, SQL, sheets, dashboards, reconciliations, DAG/ETL
-- User asks to "prove it", "reconcile it", or how you know counts/code are right
-- Any uncertainty about an edge case, number, or definition from a real run
-- **Skip for**: pure formatting, translation, chit-chat, no-code architecture discussion
+- Any coding/data/mixed deliverable about to be "done" (features, bugfixes, refactors, scripts, reports, SQL, sheets, DAG/ETL); "prove it" / "reconcile it"; doubt about an edge case or number.
+- **Skip for**: pure formatting, translation, chit-chat, no-code architecture discussion, instant ad-hoc data queries, exploratory SQL.
 
-## Degrees of freedom
+## Step 1: classify every claim
 
-- **LOW freedom** (follow exactly, no substitution): harness snapshot/lock/check, Gate 0A proof, Gate 0B edit-revert, LOCK rules, HITL boundary, Tier 1.
-- **HIGH freedom** (judgement; state the choice in the Task Card): the Gate 1 independent path, the Gate 2 invariants, the root-cause hypothesis while self-healing.
+- **Decidable** (compile/types, exit codes, schema, counts, sums, `diff = 0`, state): **machine 100%**; never human eyes.
+- **Semi-decidable** (perf, benchmarks, metric definitions, causality): machine evidence; pre-set threshold or escalate.
+- **Non-decidable** (aesthetics, strategy, priority, trade-offs): **human only**; never claim machine-verified.
 
-## Step 1: classify every claim into one of three types
-
-| Type | Examples | Verification & owner |
-|---|---|---|
-| **Decidable** | Compile/types, exit codes, schema, row counts, sums, `diff = 0`, DB/file/DOM state, zero leaks | **machine verifies 100%**; never push to human eyes |
-| **Semi-decidable** | Perf trade-offs, benchmark distributions, metric definitions, causal attribution | machine outputs quantitative evidence; pass pre-set threshold or escalate |
-| **Non-decidable** | UI aesthetics, business strategy, priority, breaking-change trade-offs, risk appetite | **human only**; never claim a machine verified it |
-
-Never claim machine verification for a non-decidable claim, nor push a decidable one to human eyes.
-
-## Step 2: set the tier and the start rule
-
-Two independent axes; do not conflate them.
+## Step 2: tier and start rule
 
 ### Axis 1: verification depth (by blast radius)
 
 | Tier | Scope | Mandatory gates |
 |---|---|---|
 | **Tier 1** | Money flow, auth, DB migrations, core algos, external financial/data reports, prod writes | all 4 gates (0A + 0B mandatory) + random/oracle sampling `N >= 200` |
-| **Tier 2** | Normal features, bugfixes, internal APIs, routine analysis reports, internal pipelines | gates 0A, 0B (spot `>= 1`; `>= 1`/new or refactored fn or req when 0A used stub/`PASS` baseline), 1, 3 + `>= 1` invariant + domain checklist |
-| **Tier 3** | Pure UI styling, copy config, one-off diagnostic probes | build + lint + smoke (`LOCK=N/A` if no 0A file); label probes `"probe, did not pass the delivery gate"` |
+| **Tier 2** | Features, bugfixes, internal APIs, routine reports/pipelines | 0A Red→Green + lock + regression + `check`; **Gate 1 or Gate 2 (one)**; 0B only if a core condition/calculation changed or 0A used a stub (1 mutation); data: 6 traps |
+| **Tier 3** | Styling, copy config, probes | build + lint + smoke (`LOCK=N/A` if no 0A file); probes labelled `"probe, did not pass the delivery gate"` |
 
-#### Path-scoped tiering (one diff, several tiers)
-
-**Default: one task, one tier** (every changed file takes the highest tier reached in the task). Lifted only when `.agents/verification-templates/tier1-scope.md` is git-tracked, `Approved-by != TODO`, and clean vs `HEAD` (staged & unstaged; `run.py snapshot`/`check` compare against `HEAD`, never `BASE`, so dirty trees cannot self-approve, and `check` fails if edited in-task).
-
-With an approved manifest, tier each changed file by its highest rule; per-file rules, the human-owned manifest, and the walk: [references/scoped-tiering.md](./references/scoped-tiering.md).
+Scoped tiering needs `.agents/verification-templates/tier1-scope.md`: [scoped-tiering.md](./references/scoped-tiering.md).
 
 ### Axis 2: start rule (by traceability and reversibility)
 
-| Situation | Action |
-|---|---|
-| Acceptance traces to external source (`SPEC`, schema, issue, failing test, user's words, approved template) **and** locally reversible | **proceed with zero approvals** |
-| Acceptance must be **invented** (new metric/def, ambiguous TZ/dedup/exclusion, conflicting readings) | draft Task Card, **ask all at once**; store the approved card in `.agents/verification-templates/<task-type>.md` with `Approved-by: <human/date>` (`TODO` until approved) and reuse |
-| Irreversible / prod / external send | verify locally, then present a dry-run/draft confirmation **before** the write/send |
+- External source (`SPEC`, issue, failing test, user's words, template) + locally reversible → **proceed, zero approvals**.
+- Acceptance **invented** (new metric/def, ambiguous TZ/dedup/exclusion, conflicting readings) → draft Task Card, **ask all at once**, store approved card in `.agents/verification-templates/<task-type>.md` (`Approved-by`, `TODO` until approved), reuse.
+- Irreversible/prod/external send → verify locally, dry-run confirmation **before** write/send.
 
-**Two-layer Goodhart guard**: external-source traceability + Gate 0A falsification + Gate 0B mutation close weak-pre-lock tests and post-lock edits.
+## The four gates
 
-## The four scientific gates
+### Gate 0: falsifiability + non-invasive lock (0A → impl → 0B)
 
-### Gate 0: falsifiability and non-invasive lock (0A before impl, 0B after green)
-
-A test that always passes carries zero information: prove first that the verifier can report failure, and lock without smearing git history, touching user work, or tripping hooks.
+A test that always passes proves nothing: prove the verifier can fail; lock non-invasively.
 
 **Gate 0A (before implementation):**
-1. Run `python <skill>/harness/run.py snapshot` (`BASE`, `PRE_STATUS`, `PRE_HASHES`, scratch exclude, manifest). **Never reset, stash-push, revert, or clean pre-existing work.**
-2. Write all Gate 0/1/2 acceptance tests or audit scripts/SQL in one pass and prove pre-lock behaviour by task type (detail: [coding.md](./references/coding.md) / [data.md](./references/data.md)):
-   - **Bugfix**: repro is red for the target bug reason before impl.
-   - **New code feature**: stub imports/types, then red from the acceptance's own assertion (never a collection/import error).
-   - **Refactor / performance**: in-place → equivalence/oracle PASS on old code, speed-up acceptance is the Red; structural → pre-edit golden fixture or `old_path → new_path` inside the locked test.
-   - **Other shapes**: removal → Red asserts the removal; upgrade → in-place refactor; bugfix + refactor → one row each; flaky → fixed seed or N-run loop.
-   - **Data / audit verifier**: injected invalid positive control fails, known-good historical negative control stays at 0 alarms; lock verifier + `--input-snapshot` + `--baseline`, run live.
-3. Run `python <skill>/harness/run.py lock <acceptance files & frozen fixtures...>` (raw-byte hash = `git hash-object --no-filters`, no WIP commit; later locks log `old → new`).
-4. Never weaken assertions, delete cases, or add skips; if acceptance is weak at 0B, log `"old hash → new hash + reason"`, strengthen, re-lock, and prove the stronger test kills the surviving 0B mutant (0A Red cannot re-run once impl is fixed).
+1. `run.py snapshot` (`BASE`/`PRE_STATUS`/`PRE_HASHES`, scratch exclude, manifest). **Never reset, stash-push, revert, or clean pre-existing work.**
+2. Write all Gate 0/1/2 acceptance tests/audit SQL in one pass; prove pre-lock behaviour by task type — detail: [coding.md](./references/coding.md) / [data.md](./references/data.md).
+3. `run.py lock <acceptance files & frozen fixtures...>` (raw-byte `--no-filters` hash, no WIP commit; later locks log `old → new`).
+4. Never weaken assertions, delete cases, or add skips; weak at 0B → log `"old hash → new hash + reason"`, strengthen, re-lock, prove it kills the mutant.
 
-**Gate 0B (after green — mandatory Tier 1; Tier 2 `>= 1` core branch, or `>= 1`/new or refactored fn/req when 0A used stub/`PASS` baseline):**
-Run only once impl is green. Record raw-byte `PRE` (`git hash-object --no-filters <impl file>` or SHA-256) → mutate 1 core logic line (`>` → `>=`, invert condition, drop SQL `WHERE` exclusion; for Python set `PYTHONDONTWRITEBYTECODE=1` / `python -B` or clear `__pycache__`, see [references/coding.md](./references/coding.md)) → confirm immediate **FAIL** → **revert by edit/backup only** (**never** `git checkout` / `git restore`), hash `== PRE`, re-run green, verify `LOCK` via `run.py check`.
+**Gate 0B (after green — Tier 1 always; Tier 2 only if a core condition/calculation changed or 0A used a stub: 1 mutation):**
+Record raw-byte `PRE` (`--no-filters` hash) → mutate 1 core logic line (`>` → `>=`, invert condition, drop SQL `WHERE` exclusion; Python: `python -B`) → immediate **FAIL** → **revert by edit/backup only** (**never** `git checkout` / `git restore`), hash `== PRE`, re-run green, verify `LOCK` via `check`.
 
 ### Gate 1: orthogonal redundancy
 
-Cross-check logic/numbers via **two independent mechanisms**:
-- ✅ Optimised impl vs brute-force oracle, static+dynamic checks, API vs real DB/FS state, two sources/granularities
-- ❌ Same test/SQL twice (stability, not correctness); mocking the SUT; copying impl into test; unverified prior output; formal-only checks (`HTTP 200`, non-empty output, 0 exceptions without structure/invariants)
-- ⚠️ **Common-source bias**: a shared broken table or buggy helper proves nothing; `>= 1` path must differ in source, granularity, or mechanism.
+Cross-check via **two independent mechanisms**: ✅ oracle vs optimised impl, static+dynamic, API vs real DB/FS, two granularities. ❌ same test/SQL twice, mocking SUT, copying impl, prior output, formal-only checks. ⚠️ **Common-source bias**: shared broken table/helper proves nothing; `>= 1` path must differ in source, granularity, or mechanism.
 
 ### Gate 2: invariants and properties
 
-Verify a relation over the whole domain (`∀x ∈ D`), never a single sample: **Algebraic** (`f(f(x)) = f(x)`), **Metamorphic** (`f(shuffle(x)) = f(x)`), **History / refactor** (`f_new(x) = f_old(x)`). Domain detail: [references/coding.md](./references/coding.md) and [references/data.md](./references/data.md).
+Verify a relation over the whole domain (`∀x ∈ D`), never one sample: **Algebraic** (`f(f(x)) = f(x)`), **Metamorphic** (`f(shuffle(x)) = f(x)`), **History / refactor** (`f_new(x) = f_old(x)`). Detail: [coding.md](./references/coding.md) and [data.md](./references/data.md).
 
 ### Gate 3: hermetic replayability
 
-- Freeze `SEED`, clock + timezone, locked input snapshot (concrete date/hash; `CURRENT_DATE`, `now()`, floating values forbidden).
-- **One replay entry point (no worktree pollution)**: prefer a native single command (`pytest tests/test_x.py`, `npm test`, `cargo test`); multi-step wrappers (`sys.exit(1)` on fail) go in `.agents/scratch/` on Tier 2/3 (`run.py snapshot` adds `**/.agents/scratch/` to `.git/info/exclude`, never `.gitignore`, never exclude `.agents/verification-templates/`), and Tier 1 verifiers become tracked repo assets (`tests/verify_<task>.py`) or a report appendix.
-- **Cross-platform shell law**: one copy-pasteable command (`exit 0` = PASS); no `&&` (absent in PowerShell 5.1) and no Bash-only `VAR=x cmd`; active `python`/`python3`; quote `@...` args (PowerShell 5.1 splatting); in PowerShell 5.1 set `[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)` once per session before UTF-8 pipes (not part of the replay command); run for real.
+- Freeze `SEED`, clock + timezone, locked input snapshot (concrete date/hash; `CURRENT_DATE`/`now()` forbidden).
+- **One replay entry point**: native command preferred; wrappers (`sys.exit(1)`) in `.agents/scratch/` on Tier 2/3 (`snapshot` adds `**/.agents/scratch/` to `.git/info/exclude`, never `.gitignore`/templates); Tier 1 verifiers tracked (`tests/verify_<task>.py`) or appendix.
+- **Cross-platform shell law**: one copy-pasteable command (`exit 0` = PASS); rules: [windows.md](./references/windows.md). Run for real.
 
-## Task Card (locked at start, pasted into every delivery)
+## Task Card (locked, pasted in every delivery)
 
+Tier 1: full. Tier 2/3: 3-line short (cells: Tier, Lock, Evidence, Replay).
+**Tier 1:**
 ```markdown
-Goal: <spec: input / output / scope / concrete dates / TZ / boundaries>
-Tier: <1|2|3> | Start: <proceed / approved (template path) / awaiting confirmation before write>
-Scope (approved tier1-scope.md only): T1=<paths + why> | T2=<paths> | T3=<paths>
-Acceptance (brackets = source: [SPEC#x] [Issue#n] [user's words] [template:name]):
-1. [Gate 0A falsification] <Red→Green, baseline, or positive/negative control>
+Goal: <spec: input/output/scope/dates/TZ/boundaries>
+Tier: <1|2|3> | Start: <proceed / approved (template) / confirm before write>
+Scope (tier1-scope.md only): T1=<paths+why> | T2=<paths> | T3=<paths>
+Acceptance (source: [SPEC#x] [Issue#n] [user] [template:name]):
+1. [Gate 0A falsification] <Red→Green/baseline/pos+neg controls>
 2. [Gate 1 orthogonal] <path A vs path B + pre-set tolerance>
-3. [Gate 2 invariant] <idempotence / conservation / metamorphic / state machine / diff=0 / continuity>
-4. [Gate 0B mutation] <broken line, test PASS→FAIL, hash == PRE after edit-revert>
-5. [Domain check] <coding: regression + diff/status vs BASE/PRE_STATUS | data: 6 traps (both if mixed)>
-Lock: BASE=<commit|stash|N/A> | PRE_STATUS=<dirty count (PRE_HASHES ok)> | LOCK=<digest> <files> (100% ok; N/A pure Tier 3)
-Evidence: <`run.py check`: exit 0 or every remaining hit listed with its reason; real stdout, exit code, metrics; [read]/[computed]/[estimated ± error]; N=, seed=>
-Replay: <single cross-platform command, 0 interactive args (fixed paths/flags allowed)>
+3. [Gate 2 invariant] <idempotence/conservation/metamorphic/state machine/diff=0>
+4. [Gate 0B mutation] <broken line PASS→FAIL; hash == PRE after edit-revert>
+5. [Domain check] <coding: regression + diff/status vs BASE/PRE_STATUS; data: 6 traps (both if mixed)>
+Lock: BASE=<commit|stash|N/A> | PRE_STATUS=<dirty count> | LOCK=<digest> <files> (100% ok; N/A Tier 3)
+Evidence: <check exit 0 or every hit + reason; stdout/exit/metrics; [read]/[computed]/[estimated ± error]; N=, seed=>
+Replay: <single cross-platform command, 0 interactive args>
 ```
 
-## Procedure (autonomous loop with bounded self-healing)
+**Tier 2/3 — 3-line short:**
+```markdown
+Goal: <spec> | Tier: <2|3> | Start: <proceed / approved>
+Lock: BASE=<commit|stash|N/A> | PRE_STATUS=<dirty count> | LOCK=<digest> <files> (100% ok; N/A pure Tier 3)
+Evidence: <check exit 0 or hit + reason; stdout/metrics; [read]/[computed]/[estimated ± error]> | Replay: <one command>
+```
 
-1. `python <skill>/harness/run.py snapshot` → load ref + `*-conventions` → set tier & start rule → write Task Card.
-2. Write all Gate 0/1/2 acceptance in one pass → prove 0A pre-lock behaviour → `python <skill>/harness/run.py lock <files>` (`N/A` only on pure Tier 3).
-3. Implement → static gate → Gates 1–2 → regression → Gate 0B + Gate 3 replay → `python <skill>/harness/run.py check` exits 0 or lists every remaining hit with its reason in the Task Card Evidence (unexplained = not done).
-4. **Bounded self-healing (max 3 rounds)**:
-   - On failure (check verifier/env first on implausible all-red runs): falsifiable root-cause hypothesis → edit impl only (never `LOCK`, except a Gate 0A step 4 strengthening with `old → new LOCK`) → re-run all gates.
-   - Round scoring (`V_t`, `V*`, `Sig_t`, `seen_sigs`, rules (a)-(d)): [references/self-healing.md](./references/self-healing.md).
-   - **Circuit-breakers** (stop with 4-part report: Hypothesis / Experiments + commands / Verbatim Evidence + minimal repro / Root cause & options): (1) `stall >= 2` or rule (b); (2) provably mutually exclusive requirements/limits; (3) fix requires prod write, file deletion, or public API break; (4) round 3 still red.
+## Procedure
+
+1. `snapshot` → load ref + `*-conventions` → tier/start → Task Card.
+2. Write all Gate 0/1/2 acceptance in one pass → prove 0A pre-lock behaviour → `run.py lock <files>` (`N/A` only on pure Tier 3).
+3. Implement → static gate → Gates 1–2 as tiered → regression → 0B if required → Gate 3 replay → `check` exit 0 or every hit + reason in Task Card Evidence (else not done).
+4. **Bounded self-healing (max 3 rounds)**: rules in [self-healing.md](./references/self-healing.md). On failure: falsifiable root-cause hypothesis → edit impl only (never `LOCK`, except Gate 0A step 4 strengthening with `old → new LOCK`) → re-run all gates. **Circuit-breakers** (4-part report: Hypothesis / Experiments / Verbatim Evidence + minimal repro / Root cause & options): same failure signature twice or 2 consecutive worse rounds; exclusive requirements; prod write/file delete/API break needed; round 3 red.
 5. **Three-layer delivery (no trailing question)**: Conclusion (`X` done) → Evidence (Task Card) → one-command replay.
 
-## Where to hand back to a human (HITL boundary)
+## HITL boundary (hand back to a human)
 
-Ask a human only in these five cases and **ask everything at once**: **Non-decidable** (taste, strategy, priority, business thresholds, breaking-change trade-offs); **No external acceptance source** (new metric/def; save in `.agents/verification-templates/` with `Approved-by`); **Irreversible external effects** (emails, file sharing, webhooks, publish, protected-branch merge); **Destructive / production** (deleting files, live service config edits, prod table writes); **Self-healing circuit-break** (four-part report for human decision). Everything else decidable and locally reversible: verify, execute, and report evidence.
+Ask a human in these five cases, **all at once**: **Non-decidable** (taste, strategy, priority, thresholds, trade-offs); **No external acceptance source** (new metric/def; save in templates with `Approved-by`); **Irreversible external effects** (emails, sharing, webhooks, publish, protected-branch merge); **Destructive/production** (delete files, live config, prod writes); **Self-healing circuit-break** (4-part report). Everything else decidable + reversible: verify, execute, report.

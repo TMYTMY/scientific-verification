@@ -89,6 +89,8 @@ references/coding.md    Pure code: features, bugfixes, refactors, performance, A
 references/data.md      Pure data: reports, sheets, dashboards, SQL, reconciliation, metric audits
 references/scoped-tiering.md   Several tiers in one diff: the manifest, the dependency walk, a worked example
 references/manual-fallback.md  What to do by hand when the harness cannot run
+references/windows.md          PowerShell 5.1 / cross-platform shell rules
+references/self-healing.md     Bounded self-healing: 3 stop rules
 CHANGELOG.md            What changed per version
 hermes-plugin/sv-gate/  Optional Hermes plugin that enforces the harness: blocks `git commit` until `run.py check` passes
 ```

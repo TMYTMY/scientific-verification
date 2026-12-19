@@ -1,54 +1,47 @@
 # Data verification detail (references/data.md)
 
-Applies to: reports, sheets, dashboards, SQL results, reconciliation, metric audits, and the data half of mixed tasks. Shared rules: [SKILL.md](../SKILL.md); **Mixed tasks** (DAG/ETL/export scripts) also follow [references/coding.md](./coding.md).
+Applies to: reports, sheets, dashboards, SQL, reconciliation, metric audits, data half of mixed tasks. Shared rules: [SKILL.md](../SKILL.md); **Mixed** (DAG/ETL/export) also [coding.md](./coding.md).
 
 ## Gate 0: falsifying and locking a data task
-
-Data tasks may lack unit tests: falsification is proving your **audit script / acceptance SQL catches real errors**:
+Data tasks may lack unit tests: falsification proves your **audit script / acceptance SQL catches real errors**:
 
 - **Gate 0A (controls & 3-artifact `LOCK`)**:
-  - **Positive control**: inject `>= 1` known-bad row into `--input-snapshot` (excluded category, dup PK, `NULL`, out-of-range date) → audit must `exit 1` or pinpoint it.
-  - **Negative control**: known-good historical baseline day → audit must `exit 0` with 0 false alarms.
-  - **Lock three artifacts**: `run.py snapshot` then `run.py lock` over (1) audit script/SQL, (2) frozen `--input-snapshot` (upstream rows), and (3) frozen pre-change `--baseline` (pre-effective partitions `diff = 0`). Save even ad-hoc SQL under `.agents/scratch/`; promote Tier 1 artifacts to repo assets or report appendix.
-- **Gate 0B (SQL/DAG Mutation Check)**: record `PRE`, drop 1 `WHERE` exclusion or corrupt a TZ offset, **execute the query/DAG live against `--input-snapshot`** (never read a pre-materialised post-change CSV), confirm failure, revert by edit (`== PRE`) and re-verify `LOCK` per [SKILL.md](../SKILL.md) Gate 0B.
+  - **Positive control**: inject `>= 1` known-bad row into `--input-snapshot` (excluded category, dup PK, `NULL`, out-of-range date) → audit `exit 1` or pinpoint it.
+  - **Negative control**: known-good historical baseline day → audit `exit 0`, 0 false alarms.
+  - **Lock three artifacts**: `run.py snapshot` then `run.py lock` over (1) audit script/SQL, (2) frozen `--input-snapshot` (upstream rows), (3) frozen pre-change `--baseline` (pre-effective partitions `diff = 0`). Save ad-hoc SQL in `.agents/scratch/`; promote Tier 1 artifacts to repo assets or appendix.
+- **Gate 0B (SQL/DAG Mutation Check)**: record `PRE`, drop 1 `WHERE` exclusion or corrupt a TZ offset, **execute the query/DAG live against `--input-snapshot`** (never a pre-materialised CSV), confirm failure, revert by edit (`== PRE`), re-verify `LOCK` per [SKILL.md](../SKILL.md) Gate 0B.
 
-## Gate 0A pre-lock proof by task type (detail)
+## Gate 1: independent recomputation + tolerance
 
-Verifier controls: inject a bad row, keep a known-good day quiet ([SKILL.md](../SKILL.md) Gate 0A).
+Compute every key number via **two independent paths** (summary vs line-item, warehouse vs BI, line-item vs raw events); never rerun the same SQL or trust prior output. Avoid **common-source bias**: `>= 1` path must reach raw source or a different granularity.
 
-- **Data / audit verifier**: `>= 1` invalid **positive control** injected into the verifier's own input (the output it audits, not the DAG's upstream input) fails; the bug repro against the old DAG is a separate Red; known-good historical **negative control** raises 0 false alarms. Lock verifier, frozen `--input-snapshot`, and pre-change `--baseline`; execute query/DAG live (never static post-change output).
+**Fix tolerance on Task Card up front** — never loosen later:
 
-## Gate 1: independent recomputation and pre-set tolerance
-
-Compute every key number via **two independent paths** (summary vs line-item sums, warehouse vs BI, line-item vs raw events); never run the same SQL twice or use unverified prior output. To avoid **common-source bias**, `>= 1` path must reach raw source or a different aggregation granularity.
-
-**Fix tolerance on the Task Card before starting** — never loosen it later:
-
-| Data type | Default tolerance rule |
+| Data type | Default tolerance |
 |---|---|
-| Row counts, integer counts (pre-dedup) | **exact equality (`0`)** |
+| Row/integer counts (pre-dedup) | **exact (`0`)** |
 | Monetary totals | `|Δ| <= smallest currency unit × line count` (rounding only) |
-| Ratios, means, floating-point metrics | relative diff `<= 1e-6`, or state report rounding |
-| Cross-system / async sources (lag or approx) | state per system SLA up front (e.g. `<= 0.5%` hourly extract / HLL) |
+| Ratios, means, floats | relative diff `<= 1e-6`, or state report rounding |
+| Cross-system / async (lag/approx) | state per-system SLA up front (e.g. `<= 0.5%` hourly / HLL) |
 
 ## Gate 2: data invariants
 
-- **Sum conservation**: `total = sum(retained parts) + explicitly counted excluded items` (never dismiss uncounted).
-- **Time continuity**: target day vs yesterday/WoW lies in past-4-week same-weekday range; any jump requires decomposition data, not guesses.
-- **Minimum observation window**: `>= 7` consecutive days (one weekly cycle; `>= 14` days when a claim rests on weekly seasonality; `>= 28` days for the past-4-week same-weekday check; `>= 2` months monthly; 7–12d convention) + day-by-day series (a total hides empty stretches compensated by other days); inspect series to separate 1-day incidents from persistent bias.
-- **Historical partitions unchanged**: partitions before effective date match `baseline.json` with `diff = 0`.
+- **Sum conservation**: `total = sum(retained parts) + explicitly counted excluded items`.
+- **Time continuity**: target day vs yesterday/WoW within past-4-week same-weekday range; jumps need decomposition data.
+- **Minimum observation window**: `>= 7` consecutive days (`>= 14` for weekly seasonality, `>= 28` for the 4-week same-weekday check, `>= 2` months monthly) + day-by-day series (a total hides empty stretches compensated by other days).
+- **Historical partitions unchanged**: before effective date match `baseline.json`, `diff = 0`.
 - **Monotonic shrinking**: each added `AND` filter only reduces or keeps row count.
 - **Permutation/association invariance**: reordering equivalent `JOIN`s / `UNION ALL`s leaves aggregates unchanged.
 
 ## Gate 3: hermetic data replay
 
-- **Kill floating time**: hard-code concrete `record_date`/partition values; `CURRENT_DATE`, `NOW()`, `"yesterday"` forbidden.
-- **Freeze inputs & params**: record `--input-snapshot` path+hash, `--baseline` path+hash, base-table partition version/snapshot ID; put params in JSON/YAML config; replay takes 0 interactive args (fixed paths/flags are fine) and executes query/DAG live against `--input-snapshot`.
-- **Template sedimentation**: store newly approved metric definitions per [SKILL.md](../SKILL.md) Step 2 Axis 2.
+- **Kill floating time**: hard-code concrete `record_date`/partitions; `CURRENT_DATE`, `NOW()`, `"yesterday"` forbidden.
+- **Freeze inputs & params**: record `--input-snapshot` and `--baseline` path+hash, base-table partition version/snapshot ID; params in JSON/YAML config; replay takes 0 interactive args (fixed paths/flags allowed) and runs the query/DAG live against `--input-snapshot`.
+- **Template sedimentation**: store approved metric definitions per [SKILL.md](../SKILL.md) Step 2 Axis 2.
 
-## The six data traps checklist (Tier 1/2; "N/A + reason" if not applicable)
+## Six data traps checklist (Tier 1/2; "N/A + reason")
 
-These six are where data work fails most often and a surface total hides the bug:
+Where data work fails most often:
 
 ### 1. Granularity and JOIN fan-out
 Verify dimension join-key uniqueness and `LEFT JOIN` row-count conservation (`after_join == before_join`):
@@ -82,26 +75,11 @@ SELECT (SELECT COUNT(*) FROM fact_left) AS before_join,
 
 ## Number-provenance tagging
 
-Tag every key number: **`[read]`** (with table/query/path), **`[computed]`** (explicit formula), or **`[estimated ± error]`** (method + error band). Narrative attribution is semi-decidable: state `"sampled N of them"`, never `"all conclusions verified"`.
+Tag every key number: **`[read]`** (table/query/path), **`[computed]`** (formula), or **`[estimated ± error]`** (method + band). Narrative attribution is semi-decidable: state `"sampled N"`, never `"all conclusions verified"`.
 
-## Acceptance criteria: good vs bad
+## Mixed-task Task Card skeleton (DAG/ETL change)
 
-Left-column items are rejected:
-
-| ❌ Bad | ✅ Good |
-|---|---|
-| Audit passes | Inject 1 excluded row → exits 1; known-good day → exits 0 |
-| Totals match / roughly right | Summary == line-item group sum (upstream raw path B); monetary `|Δ| <= 0.01 × lines` (pre-set) |
-| History / exclusions fine | Pre-effective partitions `diff = 0` vs baseline; 1,204 excluded (`is_test=1`); total = retained + excluded |
-| TZ / data complete | Cutover 00–23 hourly = 0 after cutover; 24/24 hours; in 4-week WoW range; >=7-day daily series + attribution |
-| JOINs are fine | Dim key 0 duplicates; `LEFT JOIN` before == after row counts |
-| Ran with `CURRENT_DATE` | Hard-coded `record_date = '<YYYY-MM-DD>'`, config file params |
-
-(Numbers are format examples, not thresholds.)
-
-## Mixed-task Task Card skeleton (DAG/ETL definition change)
-
-Fill per task (`"N/A + reason"` if inapplicable):
+Fill per task (`"N/A + reason"`):
 ```markdown
 Goal: from <effective date>, <dimension> whose <values> are excluded from <metric>; <transition date> counts only <window> (TZ: <local tz>).
 Tier: <1|2> | Start: <proceed [source] / approved [template:name]>; dry-run before prod write
