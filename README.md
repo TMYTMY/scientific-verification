@@ -24,7 +24,9 @@ An agent skill (Hermes / Claude Code / Codex / Cursor compatible): a delivery ga
 
 - **Tier 1** — money flow, auth, DB migrations, core algorithms, external financial/data reports: all four gates (0A +
   0B Mutation Check) + random/oracle sampling `N >= 200`
-- **Tier 2** — normal features, bugfixes, internal APIs, routine analysis: gates 0A, 0B (spot-check `>= 1`; `>= 1` per new/refactored function or requirement when 0A used a stub or `PASS` baseline), 1, 3 + at least one core invariant
+- **Tier 2** — normal features, bugfixes, internal APIs, routine analysis: 0A Red→Green + lock + regression +
+  `check`; Gate 1 or Gate 2 (one); Gate 0B only when a core condition/calculation changed or 0A used a stub
+  (1 mutation); data: the six traps checklist
 - **Tier 3** — pure styling, copy config: build + lint + smoke check only
 
 One diff can carry several tiers. With a human-approved, git-tracked `tier1-scope.md` manifest matching `HEAD`, each changed file is tiered on its own: manifest paths and everything they depend on are Tier 1, doubt escalates, the rest drops to Tier 2 or 3. Without the manifest the whole task takes its highest tier. See [references/scoped-tiering.md](./references/scoped-tiering.md).
@@ -66,10 +68,9 @@ python harness/run.py check                    # LOCK, user files intact, anti-c
 python harness/run.py selftest                 # does the harness still catch its locked defect corpus?
 ```
 
-On the locked 94-case corpus the harness catches 73/73 planted defects with 0/21 false alarms; the v3.5.1 one-liners it
-replaces caught 47/73 with 8/21 false alarms. All of that gain is on cases written while building the harness, so it
-is weaker evidence than the 44 cases taken from the CHANGELOG (both versions: 44/44). Details, limits and the speed
-numbers: [harness/BACKTEST.md](./harness/BACKTEST.md). Judgement (Gate 1 independence, invariant choice, the Gate 0B
+On the locked corpus (136 frozen cases: 96 planted defects, 40 clean controls) the harness catches 96/96 planted
+defects with 0/40 false alarms. Details, limits and the speed numbers: [harness/BACKTEST.md](./harness/BACKTEST.md).
+Judgement (Gate 1 independence, invariant choice, the Gate 0B
 mutation itself, the dependency walk, HITL) stays in `SKILL.md`, and the harness says so in every report.
 
 ## When NOT to use (and what it costs)
@@ -108,12 +109,19 @@ git clone https://github.com/TMYTMY/scientific-verification.git ~/.hermes/skills
 **Other agents** — use `SKILL.md` as a rules file and attach the relevant `references/` file per task type. Keep the
 `harness/` directory next to it (Python 3.8+, stdlib only); without it, follow `references/manual-fallback.md`.
 
+**Install (repo → profile)** — this repo installs both halves, then runs the tests:
+
+```bash
+git clone https://github.com/TMYTMY/scientific-verification.git
+cd scientific-verification && ./install.sh      # copies skill + sv-gate plugin into $HERMES_HOME
+./install.sh --check                             # exit 1 on drift between the repo and the installed copy
+```
+
 **Enforcement (Hermes, optional)** — loading the skill does not make an agent run the harness. In practice the skill
 was loaded 23 times and the harness ran on zero real deliveries. `hermes-plugin/sv-gate/` closes that gap with a
 `pre_tool_call` hook: a `git commit` is blocked unless the task has a fresh snapshot (one snapshot covers exactly one
-commit) and `run.py check` exits 0. `[sv-skip: <reason>]` is the logged escape hatch. It also labels SQL answers that
-carry no verification receipt. Install: copy the directory to `~/.hermes/plugins/sv-gate/`, add `sv-gate` to
-`plugins.enabled`, reload the gateway. Details in its README.
+commit) and `run.py check` exits 0. `[sv-skip: <reason>]` is the logged escape hatch. `install.sh` copies it to
+`$HERMES_HOME/plugins/sv-gate/`; add `sv-gate` to `plugins.enabled`, reload the gateway. Details in its README.
 
 ## Design principles
 

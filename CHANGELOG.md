@@ -2,6 +2,29 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
+## v3.11.0
+
+### Changed — gate correctness first, then less weight
+
+- **sv-gate auto-snapshot**: a `write_file` / `patch` (or a writing `terminal` command) in a repo with no valid
+  snapshot archives the old state and runs `run.py snapshot` before the write; the call is never blocked.
+- **`late_snapshot` check**: staged files whose content still equals the snapshot PRE record fail `check`
+  (snapshot taken after the edit); `--rebase-pre` records human edits as exempt. Unstaged pre-existing dirty
+  files are not flagged.
+- **`snapshot --force` no longer poisons the state**: `verify_lock` lists `lock_history` instead of failing forever.
+- **execute_code**: `ast` string-literal extraction — a docstring mentioning `git commit` no longer blocks; a real
+  commit runs the gate; regex fallback when the snippet is not parseable.
+- **`CHECK_TIMEOUT` 25 s** (Hermes `plugins.hook_callback_timeout` default 30 s); block messages and lint-disable
+  hits carry a next-step hint; `harness/run.py` drops its own `# noqa`.
+- **Removed**: the SQL-answer label (`transform_llm_output` / `pre_llm_call`), receipts and `sv_run.py`
+  (switched off in practice; dead weight).
+- **Slimmer docs**: SKILL.md 3.7k → 2.5k tokens, each reference ≤ 1.8k (`harness/weight.py`); PowerShell 5.1
+  rules moved to `references/windows.md`; Tier 2 lighter (Gate 1 or Gate 2; 0B only on core changes);
+  short 3-line Task Card for Tier 2/3; `self-healing` reduced to 3 rules.
+- **`install.sh`** copies the repo into the Hermes profile; `install.sh --check` reports drift.
+
+`selftest` 96/96, 0/40, 98/98 scenarios; `selftest --meta`: 48/48. 20 plugin tests.
+
 ## v3.10.0
 
 ### Added — `hermes-plugin/sv-gate`: the harness is enforced, not just documented
