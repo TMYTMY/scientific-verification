@@ -13,8 +13,12 @@ class GitError(RuntimeError):
     pass
 
 
-def git(repo, *args, stdin=None, ok=(0,)):
-    r = subprocess.run(["git", "-C", repo, *GIT_PIN, *args], input=stdin, capture_output=True)
+def git(repo, *args, stdin=None, ok=(0,), env=None):
+    run_env = None
+    if env:
+        run_env = dict(os.environ)
+        run_env.update(env)
+    r = subprocess.run(["git", "-C", repo, *GIT_PIN, *args], input=stdin, capture_output=True, env=run_env)
     if r.returncode not in ok:
         raise GitError("git %s exited %d: %s" % (" ".join(args), r.returncode,
                                                  r.stderr.decode("utf-8", "replace").strip()))

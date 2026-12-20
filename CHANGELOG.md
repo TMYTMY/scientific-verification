@@ -2,6 +2,34 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
+## v3.11.1
+
+### Fixed — v3.11.0 regressions and commit-gate holes
+
+v3.11.1 fixes v3.11.0 regressions (slimming and gate-correctness changes) and the holes found reviewing them.
+
+- **Accurate commit set**: the plugin derives what the commit will include (`git add` in the same command,
+  `commit -a`, commit pathspecs, staged files) and passes `check --commit-set`; INDEX blobs are compared, and an
+  unassessable commit option fails closed to the ALL set (staged ∪ tracked dirty). Fixes `git add -A && git commit`
+  and `git commit -am` bypassing `late_snapshot`.
+- **`late_snapshot` message**: names both causes (pre-existing user WIP picked up by `add -A`/`commit -a`, or a
+  snapshot taken after editing) and both remedies (`snapshot` before editing; `snapshot --rebase-pre`).
+- **Relock comparison**: `lock` stores locked contents under `.agents/scratch/sv-lock-history/<digest>/`; `check`
+  adds a `relock` check comparing stored old contents against current locked files with removal-style weakening
+  detection (removed assertions/cases, added skips/escape lines). It does not claim to detect predicate rewrites.
+  Fixes `snapshot --force` reopening the v3.8 deletion hole; strengthening (pure additions) passes.
+- **Unborn HEAD**: `snapshot` records `head: "UNBORN"`; the plugin treats a matching UNBORN state as live (no
+  churn/archives, check runs, first commit allowed), and archives it once HEAD exists.
+- **`install.sh`**: README-path clone install (`SKILL_DST == HERE`) skips skill sync and installs only the plugin;
+  a different `SKILL_DST` with `.git` is refused; unknown args/`--help` print usage and exit 2; `--dry-run` reports
+  actions without writing; copies happen before orphan deletion; child Python runs with `-B`.
+- **Plugin tests**: default to the repo harness at `../../harness/run.py` (no installed copy needed), hermetic with
+  env vars unset; added coverage for P1–P5, ALL sentinel, unborn HEAD, relock, invalid state, budget, install args.
+- **Auto-snapshot**: invalid state is left in place as evidence (never archived); total budget is 25 s with measured
+  `ms` logged; added meta mutants M49–M54; docstrings/CHANGELOG fixed for drift.
+
+`selftest` 96/96, 0/40, 110/110 scenarios; `selftest --meta`: 54/54. 30 plugin tests.
+
 ## v3.11.0
 
 ### Changed — gate correctness first, then less weight
@@ -99,8 +127,9 @@ detail moved rather than vanished. Harness untouched: `selftest` 96/96, 0/40, 64
 State the agent could previously rewrite on its own:
 
 - **Re-running `snapshot` erased LOCK**, and `check` treated "no LOCK" as a skip, so weakening a locked test and
-  re-snapshotting passed. `snapshot` now refuses to overwrite; `--force` records the discarded LOCK and every later
-  `check` fails; a missing LOCK fails unless `check --tier3`.
+  re-snapshotting passed. `snapshot` now refuses to overwrite; `--force` starts over and records the discarded LOCK
+  in `lock_history` (v3.11.0 replaced the permanent-fail behaviour; v3.11.1 adds stored-content relock comparison);
+  a missing LOCK fails unless `check --tier3`.
 - **A dirty tracked file reverted to `HEAD` passed** when `BASE` came from `git stash create`. Every dirty tracked
   file is now recorded (`PRE_DIRTY`); reverting or deleting it fails `worktree`.
 - **`git stash create` failing (`git add -N`, unmerged paths) gave `BASE=N/A`**: the whole repo scanned as new

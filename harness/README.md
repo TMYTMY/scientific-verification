@@ -6,7 +6,7 @@ stdlib only, no install step. Run it from the project being verified; `<skill>` 
 ```bash
 python <skill>/harness/run.py snapshot                   # Gate 0A step 1: BASE / PRE_STATUS / PRE_HASHES / PRE_DIRTY
 python <skill>/harness/run.py lock tests/test_x.py ...   # Gate 0A step 3: LOCK digest for the Task Card
-python <skill>/harness/run.py check [--json] [--tier3]   # before delivery
+python <skill>/harness/run.py check [--json] [--tier3] [--commit-set FILE]   # before delivery
 python <skill>/harness/run.py selftest [--meta]          # is the harness itself still sound?
 ```
 
@@ -17,7 +17,10 @@ which `snapshot` git-excludes.
 State is append-only from the agent's side:
 
 - `snapshot` refuses to overwrite an existing snapshot. `snapshot --force` starts over and records the discarded
-  LOCK in `lock_history`; `check` lists that history, and re-locking passes again.
+  LOCK in `lock_history`; `check` lists that history and re-locking passes `verify_lock`. `lock` stores locked contents
+  under `.agents/scratch/sv-lock-history/<digest>/`; the `relock` check compares them against the current locked
+  files and fails on removal-style weakening (removed assertions/cases, added skips/escape lines), not predicate
+  rewrites. Strengthening (pure additions) passes; pre-v3.11.1 states without stored content skip this check.
 - `snapshot --rebase-pre` is for a human who edited the worktree while the agent waited for approval: it re-records
   the pre-change state, keeps LOCK, exempts those paths from `late_snapshot`, and `check` prints the rebase.
 - `lock` also locks every `conftest.py` from the locked file's directory up to the root, plus root `pytest.ini` and
@@ -30,7 +33,8 @@ State is append-only from the agent's side:
 | Check | Fails when | Notes |
 |---|---|---|
 | `lock` | any locked file's raw-byte hash changed or the file is gone; nothing was locked (unless `--tier3`) | same value as `git hash-object --no-filters`, so `CRLF`-only edits are caught; `lock_history` is listed |
-| `late_snapshot` | a staged/modified/untracked file still equals its snapshot `PRE_DIRTY`/`PRE_HASHES` record and is not in `pre_history.changed_paths` — the snapshot was taken after editing | `snapshot --rebase-pre` exempts a human edit made during a wait |
+| `relock` | stored `lock_history` old content lost assertions/cases or gained skips/escape lines vs the current locked file | deletion-style weakening only; predicate rewrites are not detected; old states without stored content skip |
+| `late_snapshot` | a file the commit includes still equals its snapshot `PRE_DIRTY`/`PRE_HASHES` record and is not in `pre_history.changed_paths` — either pre-existing WIP picked up by `add -A`/`commit -a` or the snapshot was taken after editing | `snapshot --rebase-pre` exempts a human edit; plugin passes the commit set via `--commit-set FILE` (JSON `{"paths": [...], "all": bool, "index": path}`), INDEX blobs (`ls-files -s`) are compared; without it only staged files are checked |
 | `base` | `--base` differs from the snapshot BASE | only present when `--base` is passed |
 | `worktree` | a pre-existing untracked or dirty user file was deleted or overwritten, or a dirty tracked file was reverted to `HEAD` | also lists every changed and new untracked file: the blast radius to read |
 | `scan_added` | an added line contains an escape hatch, or a test file was renamed to a name the runner no longer collects | rules below; the user's untouched pre-existing files are never attributed to the agent |
@@ -59,11 +63,12 @@ carries this list in `not_covered`.
   23 / 19 from the v3.8 external audit. Locked by hash in
   [mutants/LOCK](./mutants/LOCK) *before* any check was written; `selftest` refuses to score a corpus that does not
   match. A new real escape becomes a new case plus a new LOCK line with a reason; old cases are never edited.
-- `selftest`: builds the corpus into a throwaway repo, runs the scans, then 98 end-to-end scenarios (LOCK with
+- `selftest`: builds the corpus into a throwaway repo, runs the scans, then 110 end-to-end scenarios (LOCK with
   `autocrlf`, dirty worktree and stash `BASE`, unborn `HEAD`, manifest HEAD-vs-BASE, staged/untracked/TODO manifests,
-  CLI exit codes, the full snapshot → lock → check loop, and one per v3.8 audit hole). About 5 s.
+  CLI exit codes, the full snapshot → lock → check loop, `--commit-set`, relock comparison, and one per v3.8 audit
+  hole). About 5 s.
 - `selftest --meta`: applies each mutant in [mutants/meta.py](./mutants/meta.py) to a copy of the harness and requires
-  the selftest to fail. 48/48 killed; one equivalent mutant is documented there and not counted.
+  the selftest to fail. 54/54 killed; one equivalent mutant is documented there and not counted.
 - `selftest` also holds this page and [BACKTEST.md](./BACKTEST.md) to account: `sc_docs_counts` recomputes every count
   quoted above from the corpus, the mutant list and the scenario list, and `sc_not_covered_consistent` requires the
   `not_covered` list, the `SKILL.md` `Not covered` sentence and the section above to name the same gaps. A doc claim

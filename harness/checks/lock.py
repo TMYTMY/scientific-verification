@@ -9,11 +9,13 @@ import json
 import os
 import time
 
-from . import gitio
+from . import gitio, scanners
 
 STATE_REL = ".agents/scratch/sv-state.json"
+LOCK_CONTENT_REL = ".agents/scratch/sv-lock-history"
 EXCLUDE_PATTERN = "**/.agents/scratch/"
 HEAD_FALLBACK = "HEAD (stash failed)"
+UNBORN = "UNBORN"
 FORCED = "snapshot --force"
 AUTO_ROOT_FILES = ("pytest.ini",)
 AUTO_ROOT_GLOBS = ("jest.config.*", "vitest.config.*")
@@ -84,7 +86,7 @@ def _pre_fields(root):
         blob = heads.get(p)
         pre_dirty[p] = dict(pre=gitio.file_sha(root, p) or "<deleted>",
                             head=gitio.blob_sha(blob) if blob is not None else None)
-    return dict(base=base, base_kind=base_kind, head=h, pre_status=["%s %s" % (xy, p) for xy, p in st],
+    return dict(base=base, base_kind=base_kind, head=h or UNBORN, pre_status=["%s %s" % (xy, p) for xy, p in st],
                 pre_hashes=pre_hashes, pre_dirty=pre_dirty, excluded=excluded)
 
 
@@ -169,6 +171,27 @@ def auto_lock_paths(root, files):
     return extra
 
 
+def _lock_content_dir(root, dig):
+    return os.path.join(root, *LOCK_CONTENT_REL.split("/"), dig)
+
+
+def _store_lock_content(root, entries, dig):
+    base = _lock_content_dir(root, dig)
+    for rel in sorted(entries):
+        rel = rel.replace("\\", "/")
+        if rel.startswith("/") or ".." in rel.split("/"):
+            continue
+        src = os.path.join(root, *rel.split("/"))
+        if not os.path.isfile(src):
+            continue
+        dst = os.path.join(base, *rel.split("/"))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with open(src, "rb") as fh:
+            data = fh.read()
+        with open(dst, "wb") as fh:
+            fh.write(data)
+
+
 def lock(root, state, files):
     missing = [f for f in files if not os.path.isfile(os.path.join(root, f))]
     if missing:
@@ -179,6 +202,7 @@ def lock(root, state, files):
     new = digest(state["lock"])
     if old and old != new:
         state.setdefault("lock_history", []).append(dict(old=old, new=new, at=time.strftime("%Y-%m-%dT%H:%M:%S")))
+    _store_lock_content(root, state["lock"], new)
     save(root, state)
     return new, []
 
@@ -201,45 +225,115 @@ def verify_lock(root, state, tier3=False):
                 relocks=history)
 
 
-def verify_late(root, state):
-    """Staged files whose content still equals the snapshot PRE record were edited before the snapshot.
+def verify_relock(root, state):
+    """Compare stored old LOCK contents in lock_history against the current locked files.
 
-    Only files staged for the commit are checked: a pre-existing dirty worktree file the agent never
-    touched stays out of the index, so legitimate WIP recorded by a snapshot at task start is not
-    flagged. A snapshot taken after the agent started editing records those edits as PRE_HASHES /
-    PRE_DIRTY, so the diff against BASE is empty and the gate would pass without tracking the work.
-    `snapshot --rebase-pre` records the human-edited paths in `pre_history[].changed_paths`; those are exempt.
+    Deletion-style weakening only (removed assertions/cases, added skips/escape lines); a predicate rewrite such as
+    ``== 1`` -> ``>= 0`` is not caught. Entries without stored content (pre-v3.11.1 states) are skipped.
+    """
+    history = (state or {}).get("lock_history") or []
+    current = (state or {}).get("lock") or {}
+    checked, skipped, violations, seen = [], [], [], set()
+    for entry in history:
+        old = entry.get("old")
+        if not old or old in seen:
+            continue
+        seen.add(old)
+        base = _lock_content_dir(root, old)
+        if not os.path.isdir(base):
+            skipped.append(old)
+            continue
+        for dirpath, _, names in os.walk(base):
+            for name in sorted(names):
+                full = os.path.join(dirpath, name)
+                rel = os.path.relpath(full, base).replace(os.sep, "/")
+                if rel not in current:
+                    continue
+                with open(full, "rb") as fh:
+                    old_text = gitio.decode(fh.read())
+                new_text = gitio.decode(gitio.read_bytes(root, rel) or b"")
+                if old_text is None or new_text is None:
+                    skipped.append("%s:%s" % (old, rel))
+                    continue
+                checked.append("%s:%s" % (old, rel))
+                hits = scanners.scan_removed(rel, old_text, new_text)
+                if hits:
+                    violations.append(dict(path=rel, old=old, hits=hits))
+    if violations:
+        return dict(status="fail", checked=len(checked), skipped=skipped, violations=violations,
+                    reason="lock_history old content vs current locked file: removal-style weakening in "
+                           + ", ".join(v["path"] for v in violations)
+                           + " (removed assertions/cases or added skips/escape lines; predicate rewrites are not "
+                             "detected)")
+    if not checked:
+        return dict(status="skip", checked=0, skipped=skipped, violations=[],
+                    reason="no stored lock_history content to compare")
+    return dict(status="pass", checked=len(checked), skipped=skipped, violations=[])
+
+
+def verify_late(root, state, commit_set=None):
+    """Files the commit will include whose index content still equals the snapshot PRE record.
+
+    With no ``commit_set`` only staged files are checked. A ``commit_set`` JSON (``paths``, optional ``all`` and
+    ``index``) narrows or widens the set and compares INDEX blobs (``ls-files -s``), not the worktree sha.
     """
     if not state or not state.get("git"):
         return dict(status="skip", reason="no git snapshot", violations=[])
+    index_file = (commit_set or {}).get("index")
+    env = {"GIT_INDEX_FILE": index_file} if index_file else None
     try:
-        staged = set(gitio.split_z(gitio.git(root, "diff", "--cached", "--name-only", "-z").stdout))
+        if commit_set is None:
+            candidates = set(gitio.split_z(gitio.git(root, "diff", "--cached", "--name-only", "-z").stdout))
+        else:
+            candidates = set(commit_set.get("paths") or [])
+            if commit_set.get("all"):
+                staged = set(gitio.split_z(
+                    gitio.git(root, "diff", "--cached", "--name-only", "-z", env=env).stdout))
+                status = gitio.split_z(gitio.git(
+                    root, "status", "--porcelain=v1", "-z", "--untracked-files=no", "--no-renames",
+                    env=env).stdout)
+                dirty = {item[3:] for item in status if len(item) > 3 and item[:2] != "??"}
+                candidates |= staged | dirty
     except gitio.GitError as exc:
-        return dict(status="fail", reason="cannot list staged files: %s" % exc, violations=[])
+        return dict(status="fail", reason="cannot list commit files: %s" % exc, violations=[])
     pre_dirty = state.get("pre_dirty") or {}
     pre_hashes = state.get("pre_hashes") or {}
     exempt = set()
     for entry in state.get("pre_history") or []:
         for p in entry.get("changed_paths") or []:
             exempt.add(p)
+    relevant = sorted((candidates & (set(pre_dirty) | set(pre_hashes))) - exempt)
+    index_shas = {}
+    if relevant:
+        try:
+            raw = gitio.git(root, "ls-files", "-s", "-z", "--", *relevant, env=env).stdout
+            for item in gitio.split_z(raw):
+                meta, path = item.split("\t", 1)
+                index_shas[path] = meta.split()[1]
+        except gitio.GitError as exc:
+            return dict(status="fail", reason="cannot read index blobs: %s" % exc, violations=[])
     bad = []
     for p, rec in sorted(pre_dirty.items()):
-        if p in exempt or p not in staged:
+        if p in exempt or p not in candidates:
             continue
         want = rec.get("pre")
-        now = gitio.file_sha(root, p) or "<deleted>"
+        now = index_shas.get(p, "<deleted>")
         if want and want != "<deleted>" and now == want:
             bad.append(dict(path=p, sha=now[:12], source="pre_dirty"))
     for p, sha in sorted(pre_hashes.items()):
-        if p in exempt or p in pre_dirty or p not in staged:
+        if p in exempt or p in pre_dirty or p not in candidates:
             continue
-        if sha and sha != "<deleted>" and (gitio.file_sha(root, p) or "<deleted>") == sha:
+        now = index_shas.get(p, "<deleted>")
+        if sha and sha != "<deleted>" and now == sha:
             bad.append(dict(path=p, sha=sha[:12], source="pre_hashes"))
     if bad:
         return dict(status="fail", violations=bad, exempt=sorted(exempt),
-                    reason="snapshot 喺改動之後先影 (snapshot taken after editing; content still equals the "
-                           "PRE record, not listed in pre_history.changed_paths): "
-                           + ", ".join(b["path"] for b in bad))
+                    reason="late_snapshot: content of "
+                           + ", ".join(b["path"] for b in bad)
+                           + " still equals the snapshot PRE record — either pre-existing user WIP was picked up "
+                             "by `git add -A` / `git commit -a`, or snapshot 喺改動之後先影 (snapshot taken after "
+                             "editing). Remedies: run `snapshot` before editing; if a human edited during a wait, "
+                             "run `snapshot --rebase-pre`.")
     return dict(status="pass", violations=[], exempt=sorted(exempt))
 
 

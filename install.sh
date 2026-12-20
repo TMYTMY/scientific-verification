@@ -3,6 +3,7 @@
 #
 #   ./install.sh           copy, then run selftest + plugin tests
 #   ./install.sh --check   report drift between this repo and the installed copy (exit 1 on drift)
+#   ./install.sh --dry-run print what would change; writes nothing
 #
 # Requires: bash + python3 (stdlib only). Destinations:
 #   $HERMES_HOME/skills/productivity/scientific-verification
@@ -10,7 +11,15 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
+if [ "$#" -gt 1 ]; then
+  echo "usage: $0 [install|--check|--dry-run]" >&2
+  exit 2
+fi
 MODE="${1:-install}"
+case "$MODE" in
+  install|--check|--dry-run) ;;
+  *) echo "usage: $0 [install|--check|--dry-run]" >&2; exit 2 ;;
+esac
 
 python3 - "$HERE" "$HERMES_HOME" "$MODE" <<'PY'
 import hashlib
@@ -26,6 +35,7 @@ SKILL_DST = os.path.join(home, "skills", "productivity", "scientific-verificatio
 PLUG_DST = os.path.join(home, "plugins", "sv-gate")
 SKIP_DIRS = {".git", ".agents", "__pycache__", ".pytest_cache"}
 SKIP_EXT = (".pyc", ".pyo")
+SAME = os.path.realpath(SKILL_SRC) == os.path.realpath(SKILL_DST)
 
 
 def files(root, extra_skip=()):
@@ -45,6 +55,20 @@ def sha(path):
         return hashlib.sha256(fh.read()).hexdigest()
 
 
+def actions(src, dst, extra_skip=()):
+    src_files = files(src, extra_skip)
+    dst_files = files(dst) if os.path.isdir(dst) else {}
+    out = []
+    for rel in sorted(set(src_files) | set(dst_files)):
+        if rel not in dst_files:
+            out.append(("add", rel))
+        elif rel not in src_files:
+            out.append(("delete", rel))
+        elif sha(src_files[rel]) != sha(dst_files[rel]):
+            out.append(("update", rel))
+    return out
+
+
 def drift(src, dst, extra_skip=()):
     src_files = files(src, extra_skip)
     dst_files = files(dst) if os.path.isdir(dst) else {}
@@ -61,20 +85,25 @@ def drift(src, dst, extra_skip=()):
 
 def sync(src, dst, extra_skip=()):
     src_files = files(src, extra_skip)
-    if os.path.isdir(dst):
-        for rel, path in files(dst).items():
-            if rel not in src_files:
-                os.remove(path)
     for rel, path in src_files.items():
         target = os.path.join(dst, rel)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         shutil.copy2(path, target)
+    if os.path.isdir(dst):
+        for rel, path in files(dst).items():
+            if rel not in src_files:
+                os.remove(path)
+
+
+def pairs():
+    out = [] if SAME else [("skill", SKILL_SRC, SKILL_DST, ("hermes-plugin",))]
+    out.append(("plugin", PLUG_SRC, PLUG_DST, ()))
+    return out
 
 
 def check():
     bad = []
-    for name, src, dst, skip in (("skill", SKILL_SRC, SKILL_DST, ("hermes-plugin",)),
-                                 ("plugin", PLUG_SRC, PLUG_DST, ())):
+    for name, src, dst, skip in pairs():
         for line in drift(src, dst, skip):
             bad.append("%s: %s" % (name, line))
     if bad:
@@ -85,15 +114,29 @@ def check():
     return 0
 
 
+def dry_run():
+    for name, src, dst, skip in pairs():
+        for action, rel in actions(src, dst, skip):
+            print("%s: %s %s" % (name, action, rel))
+    if SAME:
+        print("skill: in place (%s), skipped" % SKILL_SRC)
+    print("install.sh --dry-run: nothing written")
+    return 0
+
+
 def install():
-    sync(SKILL_SRC, SKILL_DST, ("hermes-plugin",))
+    if not SAME:
+        sync(SKILL_SRC, SKILL_DST, ("hermes-plugin",))
     sync(PLUG_SRC, PLUG_DST)
-    print("installed: %s" % SKILL_DST)
+    if SAME:
+        print("skill already in place: %s" % SKILL_DST)
+    else:
+        print("installed: %s" % SKILL_DST)
     print("installed: %s" % PLUG_DST)
     env = dict(os.environ, SV_GATE_TEST_HARNESS=os.path.join(SKILL_DST, "harness", "run.py"))
     steps = [
-        ([sys.executable, os.path.join(SKILL_DST, "harness", "run.py"), "selftest"], SKILL_DST, env),
-        ([sys.executable, "-m", "unittest", "tests/test_sv_gate.py"], PLUG_DST, env),
+        ([sys.executable, "-B", os.path.join(SKILL_DST, "harness", "run.py"), "selftest"], SKILL_DST, env),
+        ([sys.executable, "-B", "-m", "unittest", "tests/test_sv_gate.py"], PLUG_DST, env),
     ]
     for cmd, cwd, step_env in steps:
         print("+ %s (cwd=%s)" % (" ".join(cmd), cwd))
@@ -105,5 +148,12 @@ def install():
     return 0
 
 
-sys.exit(check() if mode == "--check" else install())
+if os.path.isdir(os.path.join(SKILL_DST, ".git")) and not SAME:
+    print("install.sh: refusing: %s has a .git directory and is not this repo (%s)" % (SKILL_DST, here))
+    sys.exit(2)
+if mode == "--check":
+    sys.exit(check())
+if mode == "--dry-run":
+    sys.exit(dry_run())
+sys.exit(install())
 PY

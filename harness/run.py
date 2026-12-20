@@ -3,7 +3,7 @@
 
     python <skill>/harness/run.py snapshot                 # Gate 0A step 1: BASE / PRE_STATUS / PRE_HASHES
     python <skill>/harness/run.py lock <acceptance files>  # Gate 0A step 3: LOCK (prints the digest for the card)
-    python <skill>/harness/run.py check [--json]           # before delivery: lock, worktree, scans, manifest
+    python <skill>/harness/run.py check [--json] [--commit-set FILE]  # before delivery: lock, worktree, scans, manifest
     python <skill>/harness/run.py selftest [--meta]        # prove the harness still catches its frozen defects
 
 Exit codes: 0 = pass, 1 = a check failed, 2 = usage or environment error (missing path, no snapshot, no git).
@@ -78,6 +78,24 @@ def _die(msg):
     return 2
 
 
+def _load_commit_set(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as exc:
+        return None, _die("--commit-set: cannot read JSON %s: %s" % (path, exc))
+    if not isinstance(data, dict):
+        return None, _die("--commit-set: expected a JSON object with paths")
+    paths = data.get("paths", [])
+    if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+        return None, _die("--commit-set: paths must be a list of strings")
+    if "all" in data and not isinstance(data["all"], bool):
+        return None, _die("--commit-set: all must be a boolean")
+    if "index" in data and not isinstance(data["index"], str):
+        return None, _die("--commit-set: index must be a string")
+    return data, 0
+
+
 def cmd_snapshot(args):
     root, is_git = _root(args)
     try:
@@ -120,17 +138,26 @@ def cmd_check(args):
     root, is_git = _root(args)
     st = lock.load(root)
     checks = {}
+    commit_set = None
+    if args.commit_set:
+        commit_set, code = _load_commit_set(args.commit_set)
+        if commit_set is None:
+            return code
 
     t0 = time.perf_counter()
     checks["lock"] = lock.verify_lock(root, st, tier3=args.tier3)
     checks["lock"]["ms"] = _ms(t0)
 
     t0 = time.perf_counter()
+    checks["relock"] = lock.verify_relock(root, st)
+    checks["relock"]["ms"] = _ms(t0)
+
+    t0 = time.perf_counter()
     if args.paths or st is None:
         checks["late_snapshot"] = dict(status="skip", reason="no snapshot" if st is None else "--paths mode",
                                        violations=[])
     else:
-        checks["late_snapshot"] = lock.verify_late(root, st)
+        checks["late_snapshot"] = lock.verify_late(root, st, commit_set)
     checks["late_snapshot"]["ms"] = _ms(t0)
 
     t0 = time.perf_counter()
@@ -211,6 +238,11 @@ def _human(r):
     for h in lk.get("relocks") or []:
         print("     lock_history %s -> %s at %s%s" % ((h.get("old") or "N/A")[:12], (h.get("new") or "N/A")[:12],
                                                      h.get("at") or "?", " (%s)" % h["reason"] if h.get("reason") else ""))
+    rl = c["relock"]
+    print("%s relock        %s" % (tag(rl["status"]), rl.get("reason") or
+                                  "%d stored lock_history content pair(s) unchanged" % rl.get("checked", 0)))
+    for v in rl.get("violations", []):
+        print("     %s old %s: %d weakening hit(s)" % (v["path"], v["old"], len(v.get("hits") or [])))
     ls = c.get("late_snapshot") or {}
     if ls:
         print("%s late_snapshot %s" % (tag(ls["status"]), ls.get("reason") or "no PRE-recorded edit precedes the snapshot"))
@@ -279,6 +311,8 @@ def main(argv=None):
     p.add_argument("--tier3", action="store_true", help="pure Tier 3 task: no LOCK required (status SKIP, not FAIL)")
     p.add_argument("--base", help="compare against this revision instead of the snapshot BASE")
     p.add_argument("--paths", nargs="+", help="scan these files/dirs whole (no-git or explicit mode)")
+    p.add_argument("--commit-set", metavar="FILE", help="JSON file with the files the commit will include "
+                   "({\"paths\": [...], optional \"all\": bool, \"index\": path}); compares INDEX blobs")
     p.add_argument("--include-docs", action="store_true", help="also scan .md/.rst/.txt prose files")
     p.add_argument("--exclude", action="append", default=[], metavar="GLOB",
                    help="skip paths matching GLOB (reported in the output; every exclusion needs a reason)")

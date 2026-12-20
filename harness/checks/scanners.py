@@ -75,6 +75,8 @@ ASSERTION = re.compile(
 TEST_ASSERTION = re.compile(  # matcher syntax: in production code `.expect(`/`.should` are ordinary method calls
     r"\bexpect\s*\(|\.should\b|\.(?:toBe|toEqual|toStrictEqual|toMatch|toContain|toThrow|toHave)\w*\s*\(")
 RAISE = re.compile(r"^\s*(?:raise\b|throw\b)")
+CASE_LINE = re.compile(r"^\s*(?:async\s+)?(?:def\s+test\w*\s*\(|class\s+Test\w*\s*\("
+                       r"|(?:it|test|describe|context)\s*\(\s*['\"`])")
 
 
 def _union(rules):
@@ -334,6 +336,31 @@ def _net_removed(path, old, new, hunks):
                 continue
             hits.append(dict(path=path, from_path=old.path, old_line=n, rule="removed-assertion",
                              text=old.raw[n - 1].strip()[:200], moved_key=t))
+    return hits
+
+
+def scan_removed(path, old_text, new_text):
+    """Removal-style weakening between two versions of one file: removed assertions/cases, added skips/escapes."""
+    old, new = Doc(path, old_text), Doc(path, new_text)
+    hunks = _difflib_hunks(old, new)
+    hits = _net_removed(path, old, new, hunks)
+    new_linenos = [n for _, nl in hunks for n in nl]
+    hits += _added_hits(new, new_linenos)
+    removed_cases, added_cases = [], []
+    for old_lines, _ in hunks:
+        for n in old_lines:
+            if 0 < n <= len(old.raw) and CASE_LINE.match(old.raw[n - 1]):
+                removed_cases.append((n, old.raw[n - 1].strip()))
+    for _, new_lines in hunks:
+        for n in new_lines:
+            if 0 < n <= len(new.raw) and CASE_LINE.match(new.raw[n - 1]):
+                added_cases.append(new.raw[n - 1].strip())
+    spare = Counter(added_cases)
+    for n, text in removed_cases:
+        if spare[text] > 0:
+            spare[text] -= 1
+            continue
+        hits.append(dict(path=path, from_path=path, old_line=n, rule="removed-case", text=text[:200]))
     return hits
 
 

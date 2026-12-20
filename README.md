@@ -104,6 +104,7 @@ Mixed work (DAG/ETL/pipelines, export scripts, report generators) reads both ref
 
 ```bash
 git clone https://github.com/TMYTMY/scientific-verification.git ~/.hermes/skills/productivity/scientific-verification
+cd ~/.hermes/skills/productivity/scientific-verification && ./install.sh   # skill already in place; installs the plugin
 ```
 
 **Other agents** — use `SKILL.md` as a rules file and attach the relevant `references/` file per task type. Keep the
@@ -115,6 +116,7 @@ git clone https://github.com/TMYTMY/scientific-verification.git ~/.hermes/skills
 git clone https://github.com/TMYTMY/scientific-verification.git
 cd scientific-verification && ./install.sh      # copies skill + sv-gate plugin into $HERMES_HOME
 ./install.sh --check                             # exit 1 on drift between the repo and the installed copy
+./install.sh --dry-run                           # print what would change; writes nothing
 ```
 
 **Enforcement (Hermes, optional)** — loading the skill does not make an agent run the harness. In practice the skill

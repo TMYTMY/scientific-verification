@@ -23,8 +23,10 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 
@@ -50,6 +52,8 @@ STATE_REL = os.path.join(".agents", "scratch", "sv-state.json")
 # Must stay below Hermes' plugins.hook_callback_timeout (default 30 s) so the hook's
 # "blocked on timeout" verdict never races our own timeout message.
 CHECK_TIMEOUT = 25
+AUTO_SNAPSHOT_BUDGET = CHECK_TIMEOUT
+UNBORN = "UNBORN"
 
 # ----------------------------------------------------------------------------- env / paths
 
@@ -143,6 +147,20 @@ def _tokens(segment: str) -> list:
     return toks
 
 
+def _git_sub_args(tokens: list):
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in _VALUE_GIT_OPTS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tokens[i], tokens[i + 1:]
+    return None, []
+
+
 def _git_invocation(tokens: list):
     """``(subcommand, dash_c_dir)`` when *tokens* starts a git command, else None.
 
@@ -153,25 +171,20 @@ def _git_invocation(tokens: list):
         return None
     if os.path.basename(tokens[0]) not in ("git", "git.exe"):
         return None
-    i, dash_c = 1, None
-    while i < len(tokens):
-        tok = tokens[i]
+    sub, _ = _git_sub_args(tokens)
+    if sub is None:
+        return None
+    dash_c = None
+    for i, tok in enumerate(tokens[1:], 1):
         if tok == "-C":
             dash_c = tokens[i + 1] if i + 1 < len(tokens) else ""
-            i += 2
-            continue
+            break
         if tok.startswith("-C") and len(tok) > 2:
             dash_c = tok[2:]
-            i += 1
-            continue
-        if tok in _VALUE_GIT_OPTS:
-            i += 2
-            continue
-        if tok.startswith("-"):
-            i += 1
-            continue
-        return tok, dash_c
-    return None
+            break
+        if tok == sub:
+            break
+    return sub, dash_c
 
 
 def _git_calls(command: str) -> list:
@@ -186,7 +199,9 @@ def _git_calls(command: str) -> list:
             continue
         found = _git_invocation(toks)
         if found:
-            calls.append({"sub": found[0], "dash_c": found[1], "cd": cd_dir, "segment": segment})
+            sub, _ = _git_sub_args(toks)
+            calls.append({"sub": found[0], "dash_c": found[1], "cd": cd_dir, "segment": segment,
+                          "argv": list(_git_sub_args(toks)[1] or [])})
     return calls
 
 
@@ -279,10 +294,10 @@ def _read_state(repo: str):
     return "ok", state
 
 
-def _current_head(repo: str) -> str:
+def _current_head(repo: str, timeout: float = 15) -> str:
     try:
         proc = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True,
-                              text=True, timeout=15, env=_subprocess_env())
+                              text=True, timeout=timeout, env=_subprocess_env())
     except Exception:  # noqa: BLE001 - an unreadable HEAD only means "cannot compare"
         return ""
     return proc.stdout.strip() if proc.returncode == 0 else ""
@@ -307,13 +322,188 @@ def _archive_state(repo: str):
 # ----------------------------------------------------------------------------- harness
 
 
-def _run_check(repo: str, harness: str):
+_COMMIT_VALUE_LONG = {"message", "file", "reuse-message", "reedit-message", "author", "date", "template",
+                      "fixup", "squash", "cleanup", "trailer"}
+_COMMIT_FLAG_LONG = {"all", "include", "only", "amend", "quiet", "verbose", "no-verify", "signoff",
+                     "no-signoff", "allow-empty", "allow-empty-message", "no-edit", "edit", "gpg-sign",
+                     "no-gpg-sign", "reset-author", "no-post-rewrite", "dry-run", "short", "branch",
+                     "porcelain", "long", "status", "no-status", "no-renames", "wait", "no-wait",
+                     "pathspec-file-nul"}
+_COMMIT_BAD_LONG = {"pathspec-from-file"}
+_COMMIT_VALUE_SHORT = set("mFCct")
+_COMMIT_FLAG_SHORT = set("aioqvens")
+
+
+def _parse_commit_args(argv: list) -> dict:
+    out = dict(all=False, include=False, only=False, pathspecs=[], bad=False, interactive=False)
+    i, after_dash = 0, False
+    while i < len(argv):
+        tok = argv[i]
+        i += 1
+        if after_dash:
+            out["pathspecs"].append(tok)
+            continue
+        if tok == "--":
+            after_dash = True
+            continue
+        if tok.startswith("--"):
+            name, has_eq, _ = tok[2:].partition("=")
+            if name in _COMMIT_BAD_LONG:
+                out["bad"] = True
+                if not has_eq and i < len(argv):
+                    i += 1
+                continue
+            if name in _COMMIT_VALUE_LONG:
+                if not has_eq:
+                    if i >= len(argv):
+                        out["bad"] = True
+                    else:
+                        i += 1
+                continue
+            if name in _COMMIT_FLAG_LONG:
+                if name == "all":
+                    out["all"] = True
+                elif name == "include":
+                    out["include"] = True
+                elif name == "only":
+                    out["only"] = True
+                continue
+            out["bad"] = True
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            j = 1
+            while j < len(tok):
+                ch = tok[j]
+                if ch in _COMMIT_FLAG_SHORT:
+                    if ch == "a":
+                        out["all"] = True
+                    elif ch == "i":
+                        out["include"] = True
+                    elif ch == "o":
+                        out["only"] = True
+                    j += 1
+                    continue
+                if ch in _COMMIT_VALUE_SHORT:
+                    if j + 1 < len(tok):
+                        j = len(tok)
+                    elif i < len(argv):
+                        i += 1
+                        j = len(tok)
+                    else:
+                        out["bad"] = True
+                        j = len(tok)
+                    continue
+                out["bad"] = True
+                j += 1
+            continue
+        out["pathspecs"].append(tok)
+    return out
+
+
+def _interactive_add(argv: list) -> bool:
+    for tok in argv:
+        if tok in ("-p", "--patch", "-i", "--interactive", "-e", "--edit"):
+            return True
+        if tok.startswith("-") and not tok.startswith("--") and any(c in tok[1:] for c in "pie"):
+            return True
+    return False
+
+
+def _git_path(repo: str, name: str) -> str:
+    proc = subprocess.run(["git", "-C", repo, "rev-parse", "--git-path", name], capture_output=True,
+                          text=True, timeout=15, env=_subprocess_env())
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or "rev-parse --git-path failed")
+    out = proc.stdout.strip()
+    return out if os.path.isabs(out) else os.path.abspath(os.path.join(repo, out))
+
+
+def _sim_env(repo: str, index_file: str, obj_dir: str) -> dict:
+    env = _subprocess_env()
+    env["GIT_INDEX_FILE"] = index_file
+    env["GIT_OBJECT_DIRECTORY"] = obj_dir
+    env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = _git_path(repo, "objects")
+    return env
+
+
+def _sim_add(repo: str, cwd: str, argv: list, env: dict, timeout=10) -> bool:
+    try:
+        proc = subprocess.run(["git", *argv], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=timeout)
+    except Exception:  # noqa: BLE001 - unassessable command: caller falls back to ALL
+        return False
+    return proc.returncode == 0
+
+
+def _changed_in_index(repo: str, env: dict, pathspecs=None) -> list:
+    head = _current_head(repo)
+    args = ["diff", "--cached", "--name-only", "-z", "HEAD"] if head else ["ls-files", "-z"]
+    if pathspecs:
+        args += ["--", *pathspecs]
+    proc = subprocess.run(["git", "-C", repo, *args], env=env, capture_output=True,
+                          text=True, timeout=15)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or "cannot list simulated index changes")
+    return sorted(p for p in proc.stdout.split("\0") if p)
+
+
+def _commit_set_file(repo: str, calls: list, idx: int, args: dict):
+    tmp = tempfile.mkdtemp(prefix="sv-gate-commitset-")
+    try:
+        real_index = _git_path(repo, "index")
+        index_file = os.path.join(tmp, "index")
+        if os.path.isfile(real_index):
+            shutil.copyfile(real_index, index_file)
+        obj_dir = os.path.join(tmp, "objects")
+        os.makedirs(obj_dir, exist_ok=True)
+        env = _sim_env(repo, index_file, obj_dir)
+        opts = _parse_commit_args(calls[idx].get("argv") or [])
+        ok = True
+        for prev in calls[:idx]:
+            if prev.get("sub") != "add":
+                continue
+            argv = prev.get("argv") or []
+            if _interactive_add(argv):
+                ok = False
+                break
+            cwd, _ = _resolve_dir(prev, args)
+            if not _sim_add(repo, cwd or repo, ["add", *argv], env):
+                ok = False
+                break
+        all_sentinel = bool(opts["bad"] or not ok)
+        if not all_sentinel:
+            if opts["all"]:
+                ok = _sim_add(repo, repo, ["add", "-u"], env)
+                if not ok:
+                    all_sentinel = True
+            if opts["pathspecs"]:
+                if not _sim_add(repo, repo, ["add", "-A", "--", *opts["pathspecs"]], env):
+                    all_sentinel = True
+        if all_sentinel:
+            _sim_add(repo, repo, ["add", "-u"], env)
+            paths = _changed_in_index(repo, env)
+        elif opts["pathspecs"] and not opts["include"]:
+            paths = _changed_in_index(repo, env, opts["pathspecs"])
+        else:
+            paths = _changed_in_index(repo, env)
+        out = os.path.join(tmp, "commit-set.json")
+        with open(out, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(dict(paths=paths, all=all_sentinel, index=index_file), fh, ensure_ascii=True)
+        return out, tmp
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+
+def _run_check(repo: str, harness: str, commit_set=None):
     """``(exit_code, stdout, stderr, seconds)``; exit_code ``"timeout"`` on TimeoutExpired."""
     started = time.time()
+    argv = [sys.executable, harness, "check", "--json"]
+    if commit_set:
+        argv += ["--commit-set", commit_set]
     try:
         proc = subprocess.run(
-            [sys.executable, harness, "check", "--json"],
-            cwd=repo, capture_output=True, text=True, timeout=CHECK_TIMEOUT, env=_subprocess_env(),
+            argv, cwd=repo, capture_output=True, text=True, timeout=CHECK_TIMEOUT, env=_subprocess_env(),
         )
     except subprocess.TimeoutExpired:
         return "timeout", "", "check timed out after %ss" % CHECK_TIMEOUT, time.time() - started
@@ -467,33 +657,51 @@ def _repo_for_path(path: str, args: dict):
     return _toplevel(cur) if os.path.isdir(cur) else None
 
 
-def _auto_snapshot(repo: str, session_id: str, tool_name: str) -> None:
+def _auto_snapshot(repo: str, session_id: str, tool_name: str, deadline=None) -> None:
     """Take a fresh snapshot before the first write; never blocks and never raises."""
+    started = time.monotonic()
+    if deadline is None:
+        deadline = started + AUTO_SNAPSHOT_BUDGET
     try:
         status, state = _read_state(repo)
-        current = _current_head(repo)
-        if status == "ok" and current and state["head"].strip() == current:
+        remaining = deadline - time.monotonic()
+        current = _current_head(repo, timeout=max(0.05, min(15, remaining))) if remaining > 0 else ""
+        if status == "ok":
+            head = state["head"].strip()
+            if (current and head == current) or (not current and head == UNBORN):
+                return
+        if status == "invalid":
+            _append_jsonl(_log_path(), {
+                "ts": _now_iso(), "session_id": session_id, "repo": repo, "result": "auto-snapshot",
+                "via": tool_name, "exit": "invalid", "error": "state file invalid; left in place",
+                "ms": int((time.monotonic() - started) * 1000),
+            })
             return
         archived = None
-        if os.path.isfile(_state_path(repo)):
+        if status == "ok" and os.path.isfile(_state_path(repo)):
             archived = _archive_state(repo)
+        remaining = deadline - time.monotonic()
         code, note = "error", ""
-        try:
-            proc = subprocess.run(
-                [sys.executable, _harness_path(), "snapshot"], cwd=repo, capture_output=True,
-                text=True, timeout=CHECK_TIMEOUT, env=_subprocess_env(),
-            )
-            code = proc.returncode
-            if proc.returncode != 0:
-                note = (proc.stderr or proc.stdout or "").strip()[:300]
-        except subprocess.TimeoutExpired:
-            code = "timeout"
-            note = "snapshot timed out after %ss" % CHECK_TIMEOUT
-        except Exception as exc:
-            note = "%s: %s" % (type(exc).__name__, exc)
+        if remaining <= 0:
+            code, note = "timeout", "auto-snapshot budget exhausted after %ss" % AUTO_SNAPSHOT_BUDGET
+        else:
+            try:
+                proc = subprocess.run(
+                    [sys.executable, _harness_path(), "snapshot"], cwd=repo, capture_output=True,
+                    text=True, timeout=remaining, env=_subprocess_env(),
+                )
+                code = proc.returncode
+                if proc.returncode != 0:
+                    note = (proc.stderr or proc.stdout or "").strip()[:300]
+            except subprocess.TimeoutExpired:
+                code = "timeout"
+                note = "snapshot timed out after %ss" % AUTO_SNAPSHOT_BUDGET
+            except Exception as exc:
+                note = "%s: %s" % (type(exc).__name__, exc)
         record = {"ts": _now_iso(), "session_id": session_id, "repo": repo,
                   "result": "auto-snapshot", "via": tool_name, "exit": code,
-                  "archived": archived, "head": current}
+                  "archived": archived, "head": current,
+                  "ms": int((time.monotonic() - started) * 1000)}
         if note:
             record["error"] = note
         _append_jsonl(_log_path(), record)
@@ -502,6 +710,7 @@ def _auto_snapshot(repo: str, session_id: str, tool_name: str) -> None:
         _append_jsonl(_log_path(), {
             "ts": _now_iso(), "session_id": session_id, "repo": repo, "result": "auto-snapshot",
             "via": tool_name, "exit": "error", "error": "%s: %s" % (type(exc).__name__, exc),
+            "ms": int((time.monotonic() - started) * 1000),
         })
 
 
@@ -509,7 +718,8 @@ def _auto_snapshot(repo: str, session_id: str, tool_name: str) -> None:
 
 
 def _gate_terminal(command: str, args: dict, session_id: str, via=None):
-    for call in _git_calls(command):
+    calls = _git_calls(command)
+    for idx, call in enumerate(calls):
         if call["sub"] not in GATED_SUBS:
             continue
         repo_dir, source = _resolve_dir(call, args)
@@ -570,7 +780,13 @@ def _gate_terminal(command: str, args: dict, session_id: str, via=None):
             })
             return {"action": "block", "message": _stale_msg(old_head)}
 
-        code, stdout, stderr, elapsed = _run_check(repo, _harness_path())
+        tmp = None
+        try:
+            commit_set, tmp = _commit_set_file(repo, calls, idx, args)
+            code, stdout, stderr, elapsed = _run_check(repo, _harness_path(), commit_set)
+        finally:
+            if tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
         if code == 0:
             _append_jsonl(_log_path(), {
                 "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
@@ -689,9 +905,10 @@ def _gate(tool_name: str, args, session_id: str):
     if tool_name in _WRITE_TOOLS:
         path = args.get("path")
         if isinstance(path, str) and path.strip():
+            started = time.monotonic()
             repo = _repo_for_path(path, args)
             if repo:
-                _auto_snapshot(repo, session_id, tool_name)
+                _auto_snapshot(repo, session_id, tool_name, deadline=started + AUTO_SNAPSHOT_BUDGET)
         return None
     if tool_name != "terminal":
         return None
@@ -702,9 +919,10 @@ def _gate(tool_name: str, args, session_id: str):
     if any(call["sub"] in GATED_SUBS for call in calls):
         return _gate_terminal(command, args, session_id)
     if _is_write_command(command):
+        started = time.monotonic()
         repo = _write_repo(command, args)
         if repo:
-            _auto_snapshot(repo, session_id, tool_name)
+            _auto_snapshot(repo, session_id, tool_name, deadline=started + AUTO_SNAPSHOT_BUDGET)
     return None
 
 

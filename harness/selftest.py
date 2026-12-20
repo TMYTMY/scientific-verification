@@ -185,6 +185,7 @@ def sc_unborn_and_cli():
         _, res = _check(repo)
         out.append(("unborn HEAD: BASE=N/A, only new files scanned",
                     st["base"] is None and [h["path"] for h in res["added"]["hits"]] == ["new.py"]))
+        out.append(("unborn HEAD records head UNBORN", st["head"] == lock.UNBORN))
         out.append(("--rebase-pre records the pre-existing untracked file", reb.returncode == 0))
         run = [sys.executable, "-B", os.path.join(HERE, "run.py"), "--repo", repo]
         r = subprocess.run(run + ["check", "--paths", os.path.join(repo, "does-not-exist")], capture_output=True)
@@ -231,7 +232,7 @@ def sc_cli_flow():
 
 
 def sc_resnapshot_keeps_lock():
-    """Re-taking a snapshot must never erase LOCK silently; --force records the discard and check keeps failing."""
+    """Re-taking a snapshot must never erase LOCK silently; --force records the discard and relock checks history."""
     repo = _fresh()
     run = [sys.executable, "-B", os.path.join(HERE, "run.py"), "--repo", repo]
     test = b"def test_a():\n    assert f() == 1\n    assert f() == 2\n"
@@ -254,19 +255,43 @@ def sc_resnapshot_keeps_lock():
         forced = lock.verify_lock(repo, lock.load(repo))
         lock.lock(repo, lock.load(repo), ["tests/test_calc.py"])
         after = lock.verify_lock(repo, lock.load(repo))
+        relock = lock.verify_relock(repo, lock.load(repo))
         history = lock.load(repo).get("lock_history") or []
         cli_hist = subprocess.run(run + ["check"], capture_output=True)
-        return [("no LOCK fails by default", no_lock["status"] == "fail"),
-                ("no LOCK is SKIP with --tier3", tier3["status"] == "skip"),
-                ("deleted assert is caught before re-snapshot", caught),
-                ("re-snapshot without --force is refused (exit 2)", refused and cli.returncode == 2),
-                ("forced re-snapshot records lock_history (no poison)",
-                 any(h.get("reason") == lock.FORCED for h in history)),
-                ("re-locking after --force passes verify_lock", forced["status"] == "fail"
-                 and after["status"] == "pass"),
-                ("check lists lock_history", b"lock_history" in cli_hist.stdout)]
+        cli_json = subprocess.run(run + ["check", "--json"], capture_output=True)
+        rep = json.loads(cli_json.stdout.decode("utf-8")) if cli_json.returncode == 1 else {}
+        out = [("no LOCK fails by default", no_lock["status"] == "fail"),
+               ("no LOCK is SKIP with --tier3", tier3["status"] == "skip"),
+               ("deleted assert is caught before re-snapshot", caught),
+               ("re-snapshot without --force is refused (exit 2)", refused and cli.returncode == 2),
+               ("forced re-snapshot records lock_history",
+                any(h.get("reason") == lock.FORCED for h in history)),
+               ("re-locking after --force passes verify_lock", forced["status"] == "fail"
+                and after["status"] == "pass"),
+               ("relock fails when an assertion was removed from stored old LOCK content",
+                relock["status"] == "fail" and relock["violations"][0]["path"] == "tests/test_calc.py"),
+               ("check names relock after forced re-lock", cli_json.returncode == 1
+                and "relock" in rep.get("failed", [])),
+               ("check lists lock_history", b"lock_history" in cli_hist.stdout)]
     finally:
         mz.remove(repo)
+    repo = _fresh()
+    run = [sys.executable, "-B", os.path.join(HERE, "run.py"), "--repo", repo]
+    try:
+        good = b"def test_a():\n    assert f() == 1\n"
+        _commit(repo, {"tests/test_calc.py": good})
+        _snap(repo)
+        lock.lock(repo, lock.load(repo), ["tests/test_calc.py"])
+        mz.write(repo, "tests/test_calc.py", good + b"    assert f() == 2\n")
+        _snap(repo, force=True)
+        lock.lock(repo, lock.load(repo), ["tests/test_calc.py"])
+        relock = lock.verify_relock(repo, lock.load(repo))
+        chk = subprocess.run(run + ["check", "--json"], capture_output=True)
+        out.append(("relock passes on a pure addition (strengthening)",
+                    relock["status"] == "pass" and chk.returncode == 0))
+    finally:
+        mz.remove(repo)
+    return out
 
 
 def sc_stash_revert_caught():
@@ -477,8 +502,10 @@ def sc_late_snapshot():
         late = rep.get("checks", {}).get("late_snapshot", {})
         out.append(("snapshot after editing fails late_snapshot",
                     chk.returncode == 1 and "late_snapshot" in rep.get("failed", [])))
-        out.append(("reason says the snapshot was taken after the edit",
-                    "改動之後" in (late.get("reason") or "")))
+        out.append(("reason names both late-snapshot causes and both remedies",
+                    "改動之後" in (late.get("reason") or "")
+                    and "add -A" in (late.get("reason") or "")
+                    and "--rebase-pre" in (late.get("reason") or "")))
         out.append(("the edited path is named", "app.py" in (late.get("reason") or "")))
     finally:
         mz.remove(repo)
@@ -515,6 +542,56 @@ def sc_late_snapshot():
     finally:
         mz.remove(repo)
     return out
+
+
+def sc_scan_removed_forms():
+    """relock comparison catches removal-style weakening and does not claim predicate rewrites."""
+    old = "def test_a():\n    assert f() == 1\n"
+    skip = "import pytest\n\n@pytest.mark.skip(reason='x')\ndef test_a():\n    assert f() == 1\n"
+    hit_skip = scanners.scan_removed("tests/test_a.py", old, skip)
+    old_cases = old + "\ndef test_b():\n    pass\n"
+    hit_case = scanners.scan_removed("tests/test_a.py", old_cases, old)
+    rewrite = "def test_a():\n    assert f() >= 0\n"
+    hit_rewrite = scanners.scan_removed("tests/test_a.py", old, rewrite)
+    stronger = old + "    assert f() == 0\n"
+    hit_stronger = scanners.scan_removed("tests/test_a.py", old, stronger)
+    return [("scan_removed catches an added skip", any(h["rule"] == "skip" for h in hit_skip)),
+            ("scan_removed catches a removed case", any(h["rule"] == "removed-case" for h in hit_case)),
+            ("scan_removed does not claim predicate rewrites", hit_rewrite == []),
+            ("scan_removed allows pure assertion additions", hit_stronger == [])]
+
+
+def sc_commit_set():
+    """--commit-set narrows late_snapshot to the commit's files and reads INDEX blobs."""
+    repo = _fresh()
+    run = [sys.executable, "-B", os.path.join(HERE, "run.py"), "--repo", repo]
+    test = b"def test_a():\n    assert f() == 1\n"
+    try:
+        _commit(repo, {"app.py": b"x = 1\n", "tests/test_a.py": test})
+        mz.write(repo, "app.py", b"x = 1\ny = 2\n")
+        subprocess.run(run + ["snapshot"], capture_output=True)
+        subprocess.run(run + ["lock", os.path.join(repo, "tests", "test_a.py")], capture_output=True)
+        mz.git(repo, "add", "app.py")
+        plain = subprocess.run(run + ["check", "--json"], capture_output=True)
+        rep_plain = json.loads(plain.stdout.decode("utf-8")) if plain.returncode == 1 else {}
+        cs = os.path.join(repo, "commit-set.json")
+        with open(cs, "w", encoding="utf-8") as fh:
+            json.dump({"paths": []}, fh)
+        excluded = subprocess.run(run + ["check", "--json", "--commit-set", cs], capture_output=True)
+        cs2 = os.path.join(repo, "commit-set-app.json")
+        with open(cs2, "w", encoding="utf-8") as fh:
+            json.dump({"paths": ["app.py"]}, fh)
+        included = subprocess.run(run + ["check", "--json", "--commit-set", cs2], capture_output=True)
+        rep_inc = json.loads(included.stdout.decode("utf-8")) if included.returncode == 1 else {}
+        hlp = subprocess.run(run + ["check", "--help"], capture_output=True)
+        return [("default check fails late_snapshot on staged PRE-content file",
+                 plain.returncode == 1 and "late_snapshot" in rep_plain.get("failed", [])),
+                ("--commit-set excluding the staged file passes late_snapshot", excluded.returncode == 0),
+                ("--commit-set including the file fails late_snapshot",
+                 included.returncode == 1 and "late_snapshot" in rep_inc.get("failed", [])),
+                ("check --help names --commit-set", b"--commit-set" in hlp.stdout)]
+    finally:
+        mz.remove(repo)
 
 
 def sc_json_ascii():
@@ -720,8 +797,8 @@ def sc_not_covered_consistent():
 SCENARIOS = [sc_lock_and_crlf, sc_dirty_worktree, sc_manifest, sc_unborn_and_cli, sc_cli_flow,
              sc_resnapshot_keeps_lock, sc_stash_revert_caught, sc_stash_failed_falls_back_to_head,
              sc_manifest_self_approval, sc_template_added_in_task, sc_base_override, sc_conftest_autolock,
-             sc_rebase_pre, sc_late_snapshot, sc_json_ascii, sc_version_consistency, sc_not_covered_consistent,
-             sc_docs_counts] + MANIFEST_ABSENT
+             sc_rebase_pre, sc_late_snapshot, sc_scan_removed_forms, sc_commit_set, sc_json_ascii,
+             sc_version_consistency, sc_not_covered_consistent, sc_docs_counts] + MANIFEST_ABSENT
 
 
 # ------------------------------------------------------------------------------------------------ meta mutation

@@ -1,5 +1,5 @@
 name: sv-gate
-version: 1.2.0
+version: 3.11.1
 description: "Force the scientific-verification harness: block git commit until `run.py check` passes."
 author: "TMYTMY"
 license: MIT

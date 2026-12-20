@@ -13,24 +13,31 @@ agent to follow actually passes.
   T13     corrupt state blocks and is kept
   T14     execute_code `git commit` is refused
   T15     non-repo directory allowed; `git -C <repo>` resolves
+  T24–T27 commit-set: add -A && commit, commit -am, two-call, ALL sentinel
+  T28     forced relock after a deleted assertion
+  T29     unborn HEAD: no archive, lock, first commit
+  T30–T31 invalid state left in place; auto-snapshot budget
+  T32–T33 install.sh --help / --dry-run; README-path clone install
 """
 
 import glob
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLUGIN_PY = os.path.join(PLUGIN_DIR, "__init__.py")
+REPO_DIR = os.path.abspath(os.path.join(PLUGIN_DIR, "..", ".."))
+REPO_HARNESS = os.path.join(REPO_DIR, "harness", "run.py")
+_REPO_TESTS = os.path.isfile(REPO_HARNESS)
 SCRATCH = os.environ.get("SV_GATE_TEST_SCRATCH") or tempfile.mkdtemp(prefix="sv-gate-tests-")
-_HOME = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
-_CANDIDATES = [os.environ.get("SV_GATE_TEST_HARNESS") or "",
-               os.path.join(PLUGIN_DIR, "..", "..", "harness", "run.py"),  # inside the skill repo
-               os.path.join(_HOME, "skills", "productivity", "scientific-verification", "harness", "run.py")]
+_CANDIDATES = [REPO_HARNESS, os.environ.get("SV_GATE_TEST_HARNESS") or ""]
 HARNESS = next(os.path.abspath(c) for c in _CANDIDATES if c and os.path.isfile(c))
 STATE_REL = os.path.join(".agents", "scratch", "sv-state.json")
 
@@ -88,6 +95,16 @@ def make_repo():
     return path
 
 
+def make_unborn_repo():
+    path = tempfile.mkdtemp(prefix="unborn-", dir=SCRATCH)
+    for cmd in (["git", "init", "-q", "."],
+                ["git", "config", "user.email", "tests@example.com"],
+                ["git", "config", "user.name", "sv-gate tests"]):
+        out = run(cmd, cwd=path)
+        assert out.returncode == 0, out.stderr
+    return path
+
+
 class SvGateTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="t-", dir=SCRATCH)
@@ -96,7 +113,7 @@ class SvGateTest(unittest.TestCase):
         self.saved = {key: os.environ.get(key) for key in ENV_KEYS}
         os.environ["SV_GATE_LOG"] = self.log
         os.environ["SV_GATE_CONFIG"] = self.config
-        os.environ.pop("SV_GATE_HARNESS", None)
+        os.environ["SV_GATE_HARNESS"] = HARNESS
         self.mod = load_plugin()
 
     def tearDown(self):
@@ -402,6 +419,8 @@ class SvGateTest(unittest.TestCase):
         self.assertIn("late_snapshot", report["failed"])
         reason = report["checks"]["late_snapshot"].get("reason") or ""
         self.assertIn("改動之後", reason)
+        self.assertIn("add -A", reason)
+        self.assertIn("--rebase-pre", reason)
         self.assertIn("a.py", reason)
 
         repo2 = make_repo()
@@ -477,6 +496,177 @@ class SvGateTest(unittest.TestCase):
         self.assertEqual(len(lint), 1)
         self.assertIn("sys.path.insert", lint[0].get("hint") or "")
         self.assertIn("noqa", lint[0].get("hint") or "")
+
+    # ------------------------------------------------------------------ v3.11.1 P1-P5
+
+    def test_t24_commit_set_blocks_dirty_pre_snapshot_in_same_call(self):
+        repo = make_repo()
+        with open(os.path.join(repo, "a.py"), "w", encoding="utf-8") as fh:
+            fh.write(A_MODIFIED)
+        self.assertEqual(self.harness(repo, "snapshot").returncode, 0)
+        with open(os.path.join(repo, "test_acceptance.py"), "w", encoding="utf-8") as fh:
+            fh.write(ACCEPTANCE)
+        self.assertEqual(self.harness(repo, "lock", "test_acceptance.py").returncode, 0)
+        blocked = self.gate("git add -A && git commit -m x", workdir=repo)
+        self.assertIsInstance(blocked, dict)
+        self.assertEqual(blocked["action"], "block")
+        self.assertIn("late_snapshot", blocked["message"])
+        self.assertIn("a.py", blocked["message"])
+        self.assertIn("add -A", blocked["message"])
+        self.assertIn("--rebase-pre", blocked["message"])
+
+    def test_t25_commit_am_single_call_blocks_and_fresh_staged_passes(self):
+        repo = make_repo()
+        with open(os.path.join(repo, "a.py"), "w", encoding="utf-8") as fh:
+            fh.write(A_MODIFIED)
+        self.assertEqual(self.harness(repo, "snapshot").returncode, 0)
+        with open(os.path.join(repo, "test_acceptance.py"), "w", encoding="utf-8") as fh:
+            fh.write(ACCEPTANCE)
+        self.assertEqual(self.harness(repo, "lock", "test_acceptance.py").returncode, 0)
+        blocked = self.gate("git commit -am x", workdir=repo)
+        self.assertIsInstance(blocked, dict)
+        self.assertEqual(blocked["action"], "block")
+        self.assertIn("late_snapshot", blocked["message"])
+
+        repo2 = make_repo()
+        self.snapshot_lock_check(repo2)
+        with open(os.path.join(repo2, "a.py"), "w", encoding="utf-8") as fh:
+            fh.write(A_MODIFIED)
+        self.assertEqual(run(["git", "add", "a.py"], cwd=repo2).returncode, 0)
+        self.assertIsNone(self.gate("git commit -m fresh", workdir=repo2))
+
+    def test_t26_two_call_add_then_commit_blocks(self):
+        repo = make_repo()
+        with open(os.path.join(repo, "a.py"), "w", encoding="utf-8") as fh:
+            fh.write(A_MODIFIED)
+        self.assertEqual(self.harness(repo, "snapshot").returncode, 0)
+        with open(os.path.join(repo, "test_acceptance.py"), "w", encoding="utf-8") as fh:
+            fh.write(ACCEPTANCE)
+        self.assertEqual(self.harness(repo, "lock", "test_acceptance.py").returncode, 0)
+        self.assertEqual(run(["git", "add", "a.py"], cwd=repo).returncode, 0)
+        blocked = self.gate("git commit -m x", workdir=repo)
+        self.assertIsInstance(blocked, dict)
+        self.assertEqual(blocked["action"], "block")
+        self.assertIn("late_snapshot", blocked["message"])
+
+    def test_t27_commit_set_all_sentinel_and_pathspec_forms(self):
+        repo = make_repo()
+        with open(os.path.join(repo, "a.py"), "w", encoding="utf-8") as fh:
+            fh.write(A_MODIFIED)
+        self.assertEqual(self.harness(repo, "snapshot").returncode, 0)
+        with open(os.path.join(repo, "test_acceptance.py"), "w", encoding="utf-8") as fh:
+            fh.write(ACCEPTANCE)
+        self.assertEqual(self.harness(repo, "lock", "test_acceptance.py").returncode, 0)
+        with open(os.path.join(repo, "paths.txt"), "w", encoding="utf-8") as fh:
+            fh.write("a.py\n")
+        blocked = self.gate("git commit --pathspec-from-file=paths.txt -m x", workdir=repo)
+        self.assertIsInstance(blocked, dict)
+        self.assertEqual(blocked["action"], "block")
+        self.assertIn("late_snapshot", blocked["message"])
+        blocked2 = self.gate("git commit -o a.py -m x", workdir=repo)
+        self.assertIsInstance(blocked2, dict)
+        self.assertEqual(blocked2["action"], "block")
+        self.assertIn("late_snapshot", blocked2["message"])
+
+    def test_t28_forced_relock_blocks_removed_assertion(self):
+        repo = make_repo()
+        test_path = os.path.join(repo, "tests", "test_calc.py")
+        os.makedirs(os.path.dirname(test_path), exist_ok=True)
+        with open(test_path, "w", encoding="utf-8") as fh:
+            fh.write("def test_calc():\n    assert f() == 1\n    assert f() == 2\n")
+        self.assertEqual(run(["git", "add", "-A"], cwd=repo).returncode, 0)
+        self.assertEqual(run(["git", "commit", "-qm", "add test"], cwd=repo).returncode, 0)
+        self.assertEqual(self.harness(repo, "snapshot").returncode, 0)
+        self.assertEqual(self.harness(repo, "lock", "tests/test_calc.py").returncode, 0)
+        with open(test_path, "w", encoding="utf-8") as fh:
+            fh.write("def test_calc():\n    assert f() == 1\n")
+        self.assertEqual(self.harness(repo, "snapshot", "--force").returncode, 0)
+        self.assertEqual(self.harness(repo, "lock", "tests/test_calc.py").returncode, 0)
+        blocked = self.gate("git commit -m x", workdir=repo)
+        self.assertIsInstance(blocked, dict)
+        self.assertEqual(blocked["action"], "block")
+        self.assertIn("relock", blocked["message"])
+
+    def test_t29_unborn_head_no_archive_lock_passes_first_commit_allowed(self):
+        repo = make_unborn_repo()
+        state = self.state_file(repo)
+        self.write("write_file", {"path": os.path.join(repo, "a.py"), "content": A_ORIGINAL})
+        self.assertTrue(os.path.isfile(state))
+        with open(state, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["head"], "UNBORN")
+        self.write("write_file", {"path": os.path.join(repo, "b.py"), "content": "def h():\n    return 3\n"})
+        self.assertEqual(self.archived(repo), [])
+        self.assertEqual(len(self.auto_records()), 1)
+        with open(os.path.join(repo, "test_acceptance.py"), "w", encoding="utf-8") as fh:
+            fh.write(ACCEPTANCE)
+        self.assertEqual(self.harness(repo, "lock", "test_acceptance.py").returncode, 0)
+        self.assertEqual(self.harness(repo, "check").returncode, 0)
+        self.assertIsNone(self.gate("git add -A && git commit -m first", workdir=repo))
+
+    def test_t30_auto_snapshot_does_not_archive_invalid_state(self):
+        repo = make_repo()
+        state = self.state_file(repo)
+        os.makedirs(os.path.dirname(state), exist_ok=True)
+        with open(state, "w", encoding="utf-8") as fh:
+            fh.write("{ this is not json")
+        self.assertIsNone(self.write("write_file", {"path": os.path.join(repo, "a.py"),
+                                                    "content": A_MODIFIED}))
+        self.assertEqual(self.archived(repo), [])
+        with open(state, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "{ this is not json")
+        records = self.auto_records()
+        self.assertEqual(records[-1]["exit"], "invalid")
+
+    def test_t31_auto_snapshot_budget_is_bounded(self):
+        self.assertLessEqual(self.mod.AUTO_SNAPSHOT_BUDGET, 25)
+        repo = make_repo()
+        slow = os.path.join(self.tmp, "slow_harness.py")
+        with open(slow, "w", encoding="utf-8") as fh:
+            fh.write("import time\ntime.sleep(5)\n")
+        os.environ["SV_GATE_HARNESS"] = slow
+        self.mod.AUTO_SNAPSHOT_BUDGET = 1
+        started = time.monotonic()
+        self.assertIsNone(self.write("write_file", {"path": os.path.join(repo, "a.py"),
+                                                    "content": A_MODIFIED}))
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 2.5)
+        records = self.auto_records()
+        self.assertEqual(records[-1]["exit"], "timeout")
+        self.assertLessEqual(records[-1]["ms"], 2000)
+
+    @unittest.skipUnless(_REPO_TESTS, "repo layout required")
+    def test_t32_install_sh_args_and_dry_run_write_nothing(self):
+        script = os.path.join(REPO_DIR, "install.sh")
+        home = os.path.join(self.tmp, "home")
+        env = dict(os.environ, HERMES_HOME=home)
+        for arg in ("--help", "--bogus"):
+            r = run([script, arg], env=env)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertFalse(os.path.exists(os.path.join(home, "plugins")))
+        r = run([script, "--dry-run"], env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(r.stdout.strip())
+        self.assertFalse(os.path.exists(os.path.join(home, "plugins")))
+        self.assertFalse(os.path.exists(os.path.join(home, "skills")))
+
+    @unittest.skipUnless(_REPO_TESTS, "repo layout required")
+    def test_t33_readme_path_clone_install_keeps_clone_clean(self):
+        home = os.path.join(self.tmp, "hermes")
+        clone = os.path.join(home, "skills", "productivity", "scientific-verification")
+        os.makedirs(os.path.dirname(clone), exist_ok=True)
+        shutil.copytree(REPO_DIR, clone, ignore=shutil.ignore_patterns(".agents", "__pycache__", ".pytest_cache"))
+        for cmd in (["git", "config", "user.email", "tests@example.com"],
+                    ["git", "config", "user.name", "sv-gate tests"],
+                    ["git", "add", "-A"]):
+            self.assertEqual(run(cmd, cwd=clone).returncode, 0)
+        self.assertEqual(run(["git", "commit", "-qm", "test snapshot"], cwd=clone).returncode, 0)
+        self.assertEqual(run(["git", "status", "--short"], cwd=clone).stdout, "")
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("SV_GATE_HARNESS", "SV_GATE_TEST_HARNESS")}
+        env["HERMES_HOME"] = home
+        r = run([os.path.join(clone, "install.sh")], cwd=clone, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(run(["git", "status", "--short"], cwd=clone).stdout, "")
 
 
 if __name__ == "__main__":

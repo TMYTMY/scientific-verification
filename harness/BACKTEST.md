@@ -70,7 +70,8 @@ What the v3.6 cases found in v3.5.1, by kind:
 
 ## Harness mutation score
 
-`selftest --meta`: **48 / 48** harness mutants killed (39 before v3.9.1 added nine self-description mutants). Each re-introduces a historical or plausible defect into a
+`selftest --meta`: **54 / 54** harness mutants killed (39 before v3.9.1 added nine self-description mutants; six
+more in v3.11.1 cover `--commit-set`, relock storage/comparison, unborn HEAD and scan-removed forms). Each re-introduces a historical or plausible defect into a
 copy of the harness (the `as any as` lookahead, UTF-16 as binary, CRLF-normalised LOCK, manifest checked without the
 index, BASE from HEAD on a dirty tree, Python `//` as a comment, untracked files dropped, and so on). One mutant,
 dropping `core.quotepath=false`, survived the first run and turned out to be equivalent: every path-carrying git call
@@ -88,7 +89,8 @@ sentence, and one that skips `sc_docs_counts` altogether. Each is killed by `sc_
 `sc_not_covered_consistent`, or `main`'s refusal of a scenario that answers fewer checks than it declares. That
 last guard exists because a mutant which only relaxes the missing-sentence branch changes nothing while every
 sentence is present — the same kind of equivalent as `core.quotepath` — so `M43` deletes a sentence instead of
-weakening the branch.
+weakening the branch. `M49`–`M54` add v3.11.1 regression mutants: `--commit-set` ignored, relock walking nothing,
+relock contents not stored, `UNBORN` recorded as null, and scan-removed skip/case forms dropped.
 
 ## Speed
 
