@@ -739,6 +739,26 @@ class SvGateTest(unittest.TestCase):
         self.assertEqual(blocked2["action"], "block")
         self.assertIn("scan_added", blocked2["message"])
 
+        # core.autocrlf=true: unmodified CRLF locked file passes, staged weakening still blocks.
+        repo3 = make_repo()
+        self.assertEqual(run(["git", "config", "core.autocrlf", "true"], cwd=repo3).returncode, 0)
+        self.assertEqual(self.harness(repo3, "snapshot").returncode, 0)
+        crlf_path = os.path.join(repo3, "test_crlf.py")
+        with open(crlf_path, "wb") as fh:
+            fh.write(b"def test_c():\r\n    assert 1 == 1\r\n")
+        self.assertEqual(self.harness(repo3, "lock", "test_crlf.py").returncode, 0)
+        self.assertIsNone(self.gate("git add -A && git commit -m crlf_ok", workdir=repo3))
+
+        with open(crlf_path, "wb") as fh:
+            fh.write(b"def test_c():\r\n    pass\r\n")
+        self.assertEqual(run(["git", "add", "test_crlf.py"], cwd=repo3).returncode, 0)
+        with open(crlf_path, "wb") as fh:
+            fh.write(b"def test_c():\r\n    assert 1 == 1\r\n")
+        blocked3 = self.gate("git commit -m crlf_sneaky", workdir=repo3)
+        self.assertIsInstance(blocked3, dict)
+        self.assertEqual(blocked3["action"], "block")
+        self.assertIn("lock", blocked3["message"])
+
     def test_t35_late_snapshot_with_trivial_edit_blocked(self):
         repo = make_repo()
         with open(os.path.join(repo, "a.py"), "w", encoding="utf-8") as fh:

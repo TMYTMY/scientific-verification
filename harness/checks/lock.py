@@ -278,6 +278,10 @@ def verify_lock(root, state, tier3=False, commit_set=None):
                         continue
                     idx_now = idx_shas.get(p)
                     if idx_now != entries[p]:
+                        if idx_now is not None:
+                            filtered = gitio.git(root, "hash-object", "--", p).stdout.decode().strip()
+                            if idx_now == filtered:
+                                continue
                         bad.append(dict(path=p, locked=entries[p][:12], now=(idx_now or "<deleted>")[:12],
                                         source="index"))
         except gitio.GitError as exc:
