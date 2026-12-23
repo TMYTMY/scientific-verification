@@ -21,7 +21,8 @@ case "$MODE" in
   *) echo "usage: $0 [install|--check|--dry-run]" >&2; exit 2 ;;
 esac
 
-python3 - "$HERE" "$HERMES_HOME" "$MODE" <<'PY'
+PY_BIN="${PYTHON:-$(command -v python3 || command -v python)}"
+"$PY_BIN" -B - "$HERE" "$HERMES_HOME" "$MODE" <<'PY'
 import hashlib
 import os
 import shutil
@@ -33,8 +34,10 @@ SKILL_SRC = here
 PLUG_SRC = os.path.join(here, "hermes-plugin", "sv-gate")
 SKILL_DST = os.path.join(home, "skills", "productivity", "scientific-verification")
 PLUG_DST = os.path.join(home, "plugins", "sv-gate")
-SKIP_DIRS = {".git", ".agents", "__pycache__", ".pytest_cache"}
-SKIP_EXT = (".pyc", ".pyo")
+SKIP_DIRS = {".git", ".github", ".agents", "__pycache__", ".pytest_cache", ".mypy_cache",
+             ".ruff_cache", ".hypothesis", ".venv", "venv", "node_modules"}
+SKIP_NAMES = {".DS_Store", "Thumbs.db", ".coverage", ".gitignore"}
+SKIP_EXT = (".pyc", ".pyo", ".pyd")
 SAME = os.path.realpath(SKILL_SRC) == os.path.realpath(SKILL_DST)
 
 
@@ -43,7 +46,7 @@ def files(root, extra_skip=()):
     for base, dirs, names in os.walk(root):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS and d not in extra_skip]
         for n in names:
-            if n.endswith(SKIP_EXT):
+            if n in SKIP_NAMES or n.endswith(SKIP_EXT):
                 continue
             p = os.path.join(base, n)
             out[os.path.relpath(p, root)] = p
@@ -93,6 +96,11 @@ def sync(src, dst, extra_skip=()):
         for rel, path in files(dst).items():
             if rel not in src_files:
                 os.remove(path)
+        for base, dirs, _ in os.walk(dst, topdown=False):
+            if any(part in SKIP_DIRS for part in os.path.relpath(base, dst).split(os.sep)):
+                continue
+            if base != dst and not os.listdir(base):
+                os.rmdir(base)
 
 
 def pairs():
@@ -135,6 +143,7 @@ def install():
     print("installed: %s" % PLUG_DST)
     env = dict(os.environ, SV_GATE_TEST_HARNESS=os.path.join(SKILL_DST, "harness", "run.py"))
     steps = [
+        ([sys.executable, "-B", os.path.join(SKILL_DST, "harness", "weight.py")], SKILL_DST, env),
         ([sys.executable, "-B", os.path.join(SKILL_DST, "harness", "run.py"), "selftest"], SKILL_DST, env),
         ([sys.executable, "-B", "-m", "unittest", "tests/test_sv_gate.py"], PLUG_DST, env),
     ]
@@ -144,7 +153,7 @@ def install():
         if r.returncode != 0:
             print("install.sh: verification failed (exit %d)" % r.returncode)
             return 1
-    print("install.sh: OK (selftest + plugin tests passed)")
+    print("install.sh: OK (weight + selftest + plugin tests passed)")
     return 0
 
 

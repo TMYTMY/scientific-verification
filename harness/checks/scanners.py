@@ -194,10 +194,7 @@ def _header_path(h):
     return p
 
 
-def _diff(repo, rev):
-    """Every tracked change vs ``rev`` with -U0 hunk line numbers, from ONE `git diff` process."""
-    out = gitio.git(repo, "diff", "-U0", "-M", "--no-ext-diff", "--no-textconv", "--src-prefix=a/",
-                    "--dst-prefix=b/", rev).stdout
+def _parse_diff_bytes(out):
     changes, cur, in_hunk = [], None, False
     for raw in out.split(b"\n"):
         if raw.startswith(b"diff --git "):
@@ -243,9 +240,18 @@ def _diff(repo, rev):
     return changes
 
 
-def _name_status(repo, rev):
+def _diff(repo, rev, cached=False, env=None):
+    """Every tracked (or cached index) change vs ``rev`` with -U0 hunk line numbers, from ONE `git diff` process."""
+    args = ["diff"] + (["--cached"] if cached else []) + [
+        "-U0", "-M", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", rev]
+    out = gitio.git(repo, *args, env=env).stdout
+    return _parse_diff_bytes(out)
+
+
+def _name_status(repo, rev, cached=False, env=None):
     """Fallback file list if the patch cannot be parsed; every entry then goes through per-file difflib."""
-    out = gitio.git(repo, "diff", "--name-status", "-z", "-M", "--no-ext-diff", rev).stdout
+    args = ["diff"] + (["--cached"] if cached else []) + ["--name-status", "-z", "-M", "--no-ext-diff", rev]
+    out = gitio.git(repo, *args, env=env).stdout
     items, res, i = gitio.split_z(out), [], 0
     while i < len(items):
         st = items[i]
@@ -389,8 +395,8 @@ def _pair_moves(deleted, new_docs):
 
 
 # ---------------------------------------------------------------------------------------------------------- scan
-def scan(repo, base, pre_hashes=None, include_docs=False, exclude=(), head_fallback=False):
-    """Scan the worktree against ``base`` (a commit, a `git stash create` snapshot, or None for an empty tree).
+def scan(repo, base, pre_hashes=None, include_docs=False, exclude=(), head_fallback=False, commit_set=None):
+    """Scan the worktree (and any differing staged index blobs) against ``base``.
 
     ``pre_hashes`` ({path: blob sha}) marks pre-existing untracked/dirty files: unchanged ones are the user's,
     not the agent's, and are skipped. ``head_fallback`` says BASE is HEAD because `git stash create` failed, so
@@ -507,6 +513,94 @@ def scan(repo, base, pre_hashes=None, include_docs=False, exclude=(), head_fallb
     changed = sorted({c.path for c in changes} | set(new_files))
     renamed = {c.path: c.old_path for c in changes if c.old_path != c.path}
     renamed.update({new.path: op for op, (_, new) in pairs.items()})
+
+    # Close index-vs-worktree desync: scan staged blobs for files that are staged (or in commit_set)
+    # and whose index content differs from worktree. Avoids blaming unstaged edits against a stash BASE.
+    idx_env = gitio.index_env(repo, commit_set)
+    wt_idx_diff = set(gitio.split_z(gitio.git(repo, "diff", "--name-only", "-z", env=idx_env).stdout))
+    if wt_idx_diff:
+        if gitio.head(repo):
+            staged_changed = set(gitio.split_z(
+                gitio.git(repo, "diff", "--cached", "--name-only", "-z", "HEAD", env=idx_env).stdout))
+        else:
+            staged_changed = set(gitio.split_z(gitio.git(repo, "ls-files", "-z", env=idx_env).stdout))
+        idx_scope = (staged_changed | set((commit_set or {}).get("paths") or [])) & wt_idx_diff
+    else:
+        idx_scope = set()
+    if idx_scope:
+        try:
+            idx_all = _diff(repo, rev, cached=True, env=idx_env)
+        except ValueError:
+            idx_all = _name_status(repo, rev, cached=True, env=idx_env)
+        idx_changes = [c for c in idx_all if (c.path in idx_scope or c.old_path in idx_scope)
+                       and not _excluded(c.path, exclude)]
+        if (base is None or head_fallback) and idx_changes:
+            cand_paths = sorted({c.path for c in idx_changes if c.status != "D"})
+            idx_shas = {}
+            if cand_paths:
+                raw_ls = gitio.git(repo, "ls-files", "-s", "-z", "--", *cand_paths, env=idx_env).stdout
+                for item in gitio.split_z(raw_ls):
+                    meta, path = item.split("\t", 1)
+                    idx_shas[path] = meta.split()[1]
+            idx_changes = [c for c in idx_changes
+                           if c.path not in pre_hashes or pre_hashes[c.path] != idx_shas.get(c.path, "<deleted>")]
+        idx_need_old = [c.old_path for c in idx_changes if c.status != "A" and (c.binary or c.rm_pre)
+                        and (include_docs or not langs.is_doc(c.path))]
+        idx_need_new = [c.path for c in idx_changes if c.status != "D"
+                        and (c.binary or c.add_pre or (c.rm_pre and c.add_rm_pre))
+                        and (include_docs or not langs.is_doc(c.path))]
+        idx_olds = {p: Doc(p, t) for p, t in ((p, gitio.decode(b)) for p, b in
+                                              (gitio.cat_files(repo, base, idx_need_old) if base else {}).items())
+                    if t is not None}
+        idx_news = gitio.cat_index_files(repo, idx_need_new, env=idx_env)
+        idx_added, idx_removed = [], []
+        seen_added = {(h["path"], h["line"], h["rule"], h["text"]) for h in added}
+        seen_removed = {(h["path"], h["from_path"], h["old_line"], h["rule"], h["text"]) for h in kept}
+        for c in idx_changes:
+            if not keep(c.path):
+                continue
+            old = idx_olds.get(c.old_path)
+            if c.status == "D":
+                if old is not None:
+                    idx_removed += _net_removed(c.path, old, EMPTY, [(list(range(1, len(old.raw) + 1)), [])])
+                continue
+            if c.old_path != c.path and langs.is_test_file(c.old_path) and not langs.is_test_file(c.path):
+                idx_removed.append(dict(path=c.path, from_path=c.old_path, old_line=1, rule="test-uncollected",
+                                        text="%s -> %s" % (c.old_path, c.path)))
+            if not (c.binary or c.add_pre or (c.rm_pre and c.add_rm_pre)):
+                if old is not None:
+                    idx_removed += _net_removed(c.path, old, EMPTY, c.hunks)
+                continue
+            t, state = gitio.decode_source(idx_news.get(c.path))
+            if t is None:
+                (undecodable if state == "undecodable" else skipped).append(c.path)
+                continue
+            new = Doc(c.path, t)
+            hunks = c.hunks
+            if c.binary:
+                if old is None and c.status != "A":
+                    skipped.append(c.path)
+                    continue
+                hunks = _difflib_hunks(old or EMPTY, new)
+            idx_added += _added_hits(new, [n for _, new_ln in hunks for n in new_ln])
+            if old is not None:
+                idx_removed += _net_removed(c.path, old, new, hunks)
+        for h in idx_added:
+            k = (h["path"], h["line"], h["rule"], h["text"])
+            if k not in seen_added:
+                seen_added.add(k)
+                added.append(h)
+        for h in idx_removed:
+            h.pop("moved_key", None)
+            k = (h["path"], h["from_path"], h["old_line"], h["rule"], h["text"])
+            if k not in seen_removed:
+                seen_removed.add(k)
+                kept.append(h)
+        changed = sorted(set(changed) | {c.path for c in idx_changes})
+        for c in idx_changes:
+            if c.old_path != c.path and c.path not in renamed:
+                renamed[c.path] = c.old_path
+
     return dict(
         added=dict(hits=added),
         removed=dict(hits=kept),

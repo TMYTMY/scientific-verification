@@ -1,98 +1,93 @@
 # Data verification detail (references/data.md)
 
-Applies to: reports, sheets, dashboards, SQL, reconciliation, metric audits, data half of mixed tasks. Shared rules: [SKILL.md](../SKILL.md); **Mixed** (DAG/ETL/export) also [coding.md](./coding.md).
+Reports, sheets, dashboards, SQL, reconciliations, metric audits, data half of mixed tasks. Shared rules: [SKILL.md](../SKILL.md); **Mixed** (DAG/ETL/export): also [coding.md](./coding.md).
 
 ## Gate 0: falsifying and locking a data task
-Data tasks may lack unit tests: falsification proves your **audit script / acceptance SQL catches real errors**:
+Prove the **audit script/SQL catches real errors**:
 
-- **Gate 0A (controls & 3-artifact `LOCK`)**:
-  - **Positive control**: inject `>= 1` known-bad row into `--input-snapshot` (excluded category, dup PK, `NULL`, out-of-range date) → audit `exit 1` or pinpoint it.
-  - **Negative control**: known-good historical baseline day → audit `exit 0`, 0 false alarms.
-  - **Lock three artifacts**: `run.py snapshot` then `run.py lock` over (1) audit script/SQL, (2) frozen `--input-snapshot` (upstream rows), (3) frozen pre-change `--baseline` (pre-effective partitions `diff = 0`). Save ad-hoc SQL in `.agents/scratch/`; promote Tier 1 artifacts to repo assets or appendix.
-- **Gate 0B (SQL/DAG Mutation Check)**: record `PRE`, drop 1 `WHERE` exclusion or corrupt a TZ offset, **execute the query/DAG live against `--input-snapshot`** (never a pre-materialised CSV), confirm failure, revert by edit (`== PRE`), re-verify `LOCK` per [SKILL.md](../SKILL.md) Gate 0B.
+- **0A (controls & 3-artifact `LOCK`)**:
+  - **Positive control**: inject `>= 1` bad row into `--input-snapshot` (excluded category, dup PK, `NULL`, out-of-range date) → audit `exit 1`/pinpoints it.
+  - **Negative control**: known-good baseline day → audit `exit 0`, 0 alarms.
+  - **Lock 3 artifacts**: `run.py snapshot` → `run.py lock` over (1) audit script/SQL, (2) frozen `--input-snapshot`, (3) frozen `--baseline` (pre-effective `diff=0`). Ad-hoc SQL in `.agents/scratch/`; promote T1 artifacts to repo/appendix.
+- **0B (SQL/DAG mutant)**: record `PRE`, drop 1 `WHERE` exclusion or corrupt TZ offset, **run live against `--input-snapshot`** (never static CSV), confirm fail, edit-revert (`== PRE`), verify `LOCK` ([SKILL.md](../SKILL.md) Gate 0B).
 
 ## Gate 1: independent recomputation + tolerance
 
-Compute every key number via **two independent paths** (summary vs line-item, warehouse vs BI, line-item vs raw events); never rerun the same SQL or trust prior output. Avoid **common-source bias**: `>= 1` path must reach raw source or a different granularity.
+Two independent paths (summary vs line-item, warehouse vs BI, line-item vs raw); never rerun same SQL or trust prior output. Avoid **common-source bias**: `>= 1` path hits raw source or different granularity.
 
-**Fix tolerance on Task Card up front** — never loosen later:
+**Fix tolerance up front** — never loosen later:
 
 | Data type | Default tolerance |
 |---|---|
 | Row/integer counts (pre-dedup) | **exact (`0`)** |
-| Monetary totals | `|Δ| <= smallest currency unit × line count` (rounding only) |
-| Ratios, means, floats | relative diff `<= 1e-6`, or state report rounding |
-| Cross-system / async (lag/approx) | state per-system SLA up front (e.g. `<= 0.5%` hourly / HLL) |
+| Monetary totals | `|Δ| <= smallest unit × line count` (rounding only) |
+| Ratios, means, floats | rel diff `<= 1e-6`, or report rounding |
+| Cross-system / async | per-system SLA up front (e.g. `<= 0.5%` / HLL) |
 
 ## Gate 2: data invariants
 
-- **Sum conservation**: `total = sum(retained parts) + explicitly counted excluded items`.
-- **Time continuity**: target day vs yesterday/WoW within past-4-week same-weekday range; jumps need decomposition data.
-- **Minimum observation window**: `>= 7` consecutive days (`>= 14` for weekly seasonality, `>= 28` for the 4-week same-weekday check, `>= 2` months monthly) + day-by-day series (a total hides empty stretches compensated by other days).
-- **Historical partitions unchanged**: before effective date match `baseline.json`, `diff = 0`.
-- **Monotonic shrinking**: each added `AND` filter only reduces or keeps row count.
-- **Permutation/association invariance**: reordering equivalent `JOIN`s / `UNION ALL`s leaves aggregates unchanged.
+- **Sum conservation**: `total = sum(retained) + counted excluded`.
+- **Time continuity**: target day vs yesterday/WoW within 4-week same-weekday range; decompose jumps with data.
+- **Min window**: `>= 7` days (`>= 14` weekly seasonality, `>= 28` 4-week same-weekday, `>= 2` months monthly) + daily series (totals hide empty days).
+- **Historical partitions**: before effective date match `baseline.json`, `diff=0`.
+- **Monotonic shrinking**: added `AND` filters only keep/reduce rows.
+- **Permutation/assoc.**: reordering equivalent `JOIN`/`UNION ALL` preserves aggregates.
 
-## Gate 3: hermetic data replay
+## Gate 3: hermetic replay
 
-- **Kill floating time**: hard-code concrete `record_date`/partitions; `CURRENT_DATE`, `NOW()`, `"yesterday"` forbidden.
-- **Freeze inputs & params**: record `--input-snapshot` and `--baseline` path+hash, base-table partition version/snapshot ID; params in JSON/YAML config; replay takes 0 interactive args (fixed paths/flags allowed) and runs the query/DAG live against `--input-snapshot`.
-- **Template sedimentation**: store approved metric definitions per [SKILL.md](../SKILL.md) Step 2 Axis 2.
+- **No floating time**: hard-code `record_date`/partitions; `CURRENT_DATE`/`NOW()`/`"yesterday"` forbidden.
+- **Freeze inputs**: record `--input-snapshot` + `--baseline` path/hash, partition version/snapshot ID; params in JSON/YAML; 0 interactive args; run query/DAG live against `--input-snapshot`.
+- **Templates**: save approved metric defs per [SKILL.md](../SKILL.md) Step 2 Axis 2.
 
-## Six data traps checklist (Tier 1/2; "N/A + reason")
+## Six data traps checklist (T1/T2; "N/A + reason")
 
-Where data work fails most often:
-
-### 1. Granularity and JOIN fan-out
-Verify dimension join-key uniqueness and `LEFT JOIN` row-count conservation (`after_join == before_join`):
+### 1. Granularity & JOIN fan-out
+Verify dim key uniqueness and `LEFT JOIN` count conservation (`after_join == before_join`):
 ```sql
 SELECT join_key, COUNT(*) AS cnt FROM dim_table GROUP BY join_key HAVING COUNT(*) > 1;
 SELECT (SELECT COUNT(*) FROM fact_left) AS before_join,
        (SELECT COUNT(*) FROM fact_left l LEFT JOIN dim_table r ON l.k = r.join_key) AS after_join;
 ```
 
-### 2. NULL semantics traps
-- `COUNT(*)` counts `NULL`; `COUNT(col)` skips it. `SUM`/`AVG` skip `NULL` (all-`NULL` returns `NULL`, not `0` — watch `COALESCE`).
-- `WHERE col <> 'x'` **drops `col IS NULL`** (use `col IS DISTINCT FROM 'x'` or `OR col IS NULL`); `NOT IN (SELECT ...)` returns 0 rows if subquery has **any `NULL`** (use `NOT EXISTS`).
+### 2. NULL semantics
+- `COUNT(*)` counts `NULL`; `COUNT(col)` skips it. `SUM`/`AVG` skip `NULL` (all-`NULL` → `NULL`, watch `COALESCE`).
+- `col <> 'x'` **drops `NULL`** (use `IS DISTINCT FROM` or `OR col IS NULL`); `NOT IN (SELECT ...)` returns 0 rows on any `NULL` (use `NOT EXISTS`).
 - Report `NULL` counts/ratios for key columns.
 
-### 3. Timezone and partition boundary conversion
-- State each table's timezone (`UTC+N`) and distinguish partition-field date from event timestamp.
-- **Cutover day**: pull local 00–23 hourly distribution; every hour after cutover must be `0`.
-- **Cross-TZ partitions**: for `UTC+N` (`N > 0`), UTC partition `D` maps to local `D N:00`–`D+1 (N−1):59`; querying full local day `D` requires scanning UTC partitions `D−1` and `D` (for `N < 0`, `D` and `D+1`).
+### 3. Timezone & partition boundaries
+- State each table's TZ (`UTC+N`); distinguish partition date from event ts.
+- **Cutover day**: local 00–23 hourly series; hours after cutover must be `0`.
+- **Cross-TZ**: for `UTC+N` (`N>0`), UTC partition `D` = local `D N:00`–`D+1 (N−1):59`; full local day `D` needs UTC `D−1` & `D` (`N<0`: `D` & `D+1`).
 
-### 4. Partition completeness and late arrival
-- Confirm `24/24` hours populated in latest partition; on WoW collapse, **suspect unfinished/lagging upstream partition first**, not business decline.
-- Pipelines with late arrivals must state data watermark and finality time.
+### 4. Partition completeness & late arrival
+- Confirm `24/24` hours in latest partition; on WoW drop, **suspect lagging upstream first**.
+- State watermark & finality time for late-arriving pipelines.
 
-### 5. Transparent dedup rules
-- State dedup key and conflict-resolution rule (earliest/latest ts, highest status).
-- Output rows before dedup, after dedup, and dropped as duplicates (confirm drop ratio did not spike).
+### 5. Dedup rules
+- State dedup key and tie-breaker (earliest/latest ts, highest status).
+- Report rows before dedup, after dedup, and dropped (watch drop-ratio spikes).
 
-### 6. Types and unit conversion
-- Watch integer division (`1 / 2 = 0`), float error, string-number comparison (`'10' < '9'`).
-- Confirm matching units: cents vs dollars, ms vs s, `0.15` vs `15`, PV vs UV (**never sum UV across days or groups**).
+### 6. Types & units
+- Watch int division (`1/2=0`), float error, string sort (`'10'<'9'`).
+- Match units: cents/dollars, ms/s, `0.15`/`15`, PV/UV (**never sum UV across days/groups**).
 
 ## Number-provenance tagging
 
-Tag every key number: **`[read]`** (table/query/path), **`[computed]`** (formula), or **`[estimated ± error]`** (method + band). Narrative attribution is semi-decidable: state `"sampled N"`, never `"all conclusions verified"`.
+Tag key numbers: **`[read]`** (table/query/path), **`[computed]`** (formula), **`[estimated ± error]`** (method/band). Attribution is semi-decidable: write `"sampled N"`, never `"all verified"`.
 
-## Mixed-task Task Card skeleton (DAG/ETL change)
+## Mixed-task Task Card skeleton (DAG/ETL)
 
-Fill per task (`"N/A + reason"`):
 ```markdown
-Goal: from <effective date>, <dimension> whose <values> are excluded from <metric>; <transition date> counts only <window> (TZ: <local tz>).
-Tier: <1|2> | Start: <proceed [source] / approved [template:name]>; dry-run before prod write
+Goal: from <date>, <dim> with <values> excluded from <metric>; <cutover> counts <window> (TZ: <tz>).
+Tier: <1|2> | Start: <proceed [src] / approved [template:name]>; dry-run before prod write
 Acceptance:
-1. [Gate 0A] mock <effective date>, inject <excluded value> → exits 1; <good date> → exits 0
-2. [Gate 1 orthogonal] summary total (<effective date>) == sum(retained line items) (tol 0); output (<transition date>) == raw table count (<window>)
-3. [Gate 2 invariant] pre-<effective date> partitions diff 0 vs baseline; <transition date> total = retained + excluded (<window>)
-4. [Gate 0B mutation] post-green drop exclusion → exits 1 (hash == PRE after edit-revert)
-5. [Domain checks]
-   - [Coding] lint/types 0 err; existing DAG tests pass; `run.py check` PASS (task files only, scans clean)
-   - [Data] hourly TZ cutover; partition completeness; join-key uniqueness; key-col NULL counts
-Lock: BASE=<commit|stash|N/A> | PRE_STATUS=<dirty count (PRE_HASHES ok)> | LOCK=<hash> <audit test / input fixture / baseline>
-Evidence: <real exit codes, diff counts; [read]/[computed]/[estimated ± error]>
-Replay: python -m pytest <audit test> --input-snapshot=<frozen raw input> --baseline=<frozen baseline>
+1. [0A] mock <date>, inject <excluded> → exit 1; <good date> → exit 0
+2. [1] summary (<date>) == sum(retained items) (tol 0); <cutover> == raw count (<window>)
+3. [2] pre-<date> diff 0 vs baseline; <cutover> total = retained + excluded (<window>)
+4. [0B] drop exclusion → exit 1 (hash == PRE after edit-revert)
+5. [Domain] [Coding] lint/types 0 err; DAG tests pass; `run.py check` PASS | [Data] TZ cutover, completeness, join uniqueness, NULL counts
+Lock: BASE=<commit|stash|N/A> | PRE_STATUS=<n> | LOCK=<hash> <test / fixture / baseline>
+Evidence: <exit codes, diffs; [read]/[computed]/[estimated ± error]>
+Replay: python -m pytest <audit test> --input-snapshot=<raw> --baseline=<baseline>
 ```
-Register `--input-snapshot` and `--baseline` via `pytest_addoption` in `conftest.py`; run real SQL/DAG against `--input-snapshot` (no Bash `VAR=x`).
+Register `--input-snapshot`/`--baseline` via `pytest_addoption` in `conftest.py`; run live against `--input-snapshot` (no Bash `VAR=x`).

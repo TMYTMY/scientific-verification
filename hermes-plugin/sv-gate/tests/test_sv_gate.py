@@ -3,7 +3,7 @@
 Run:  cd <plugin dir> && python3 -m unittest -v tests/test_sv_gate.py
 
 Every commit-gate test gets its own throwaway repo (a fresh mkdtemp under
-$SV_GATE_TEST_SCRATCH or the system temp dir — nothing is deleted) and the REAL harness, so a green run
+$SV_GATE_TEST_SCRATCH or a temp dir deleted on exit) and the REAL harness, so a green run
 also proves the snapshot → acceptance → lock → check sequence the block message tells the
 agent to follow actually passes.
 
@@ -18,8 +18,11 @@ agent to follow actually passes.
   T29     unborn HEAD: no archive, lock, first commit
   T30–T31 invalid state left in place; auto-snapshot budget
   T32–T33 install.sh --help / --dry-run; README-path clone install
+  T34–T39 index/worktree desync, late_snapshot edit, shell/AST parser, auto-snapshot, --tier3
+  T40     install.sh copy install and --check drift detection
 """
 
+import atexit
 import glob
 import importlib.util
 import json
@@ -36,10 +39,33 @@ PLUGIN_PY = os.path.join(PLUGIN_DIR, "__init__.py")
 REPO_DIR = os.path.abspath(os.path.join(PLUGIN_DIR, "..", ".."))
 REPO_HARNESS = os.path.join(REPO_DIR, "harness", "run.py")
 _REPO_TESTS = os.path.isfile(REPO_HARNESS)
-SCRATCH = os.environ.get("SV_GATE_TEST_SCRATCH") or tempfile.mkdtemp(prefix="sv-gate-tests-")
+_USER_SCRATCH = os.environ.get("SV_GATE_TEST_SCRATCH")
+SCRATCH = _USER_SCRATCH or tempfile.mkdtemp(prefix="sv-gate-tests-")
 _CANDIDATES = [REPO_HARNESS, os.environ.get("SV_GATE_TEST_HARNESS") or ""]
 HARNESS = next(os.path.abspath(c) for c in _CANDIDATES if c and os.path.isfile(c))
 STATE_REL = os.path.join(".agents", "scratch", "sv-state.json")
+
+
+def _rmtree(path):
+    if not os.path.exists(path):
+        return
+
+    def onerr(func, target, _exc):
+        os.chmod(target, 0o700)
+        func(target)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=onerr)
+    else:
+        shutil.rmtree(path, onerror=onerr)
+
+
+if not _USER_SCRATCH:
+    atexit.register(_rmtree, SCRATCH)
+
+
+def _sh_path(path):
+    return path.replace("\\", "/")
 
 A_ORIGINAL = "def f():\n    return 1\n"
 A_MODIFIED = A_ORIGINAL + "\n\ndef g():\n    return 2\n"
@@ -85,7 +111,8 @@ def make_repo():
     path = tempfile.mkdtemp(prefix="repo-", dir=SCRATCH)
     for cmd in (["git", "init", "-q", "."],
                 ["git", "config", "user.email", "tests@example.com"],
-                ["git", "config", "user.name", "sv-gate tests"]):
+                ["git", "config", "user.name", "sv-gate tests"],
+                ["git", "config", "commit.gpgsign", "false"]):
         out = run(cmd, cwd=path)
         assert out.returncode == 0, out.stderr
     with open(os.path.join(path, "a.py"), "w", encoding="utf-8") as fh:
@@ -99,7 +126,8 @@ def make_unborn_repo():
     path = tempfile.mkdtemp(prefix="unborn-", dir=SCRATCH)
     for cmd in (["git", "init", "-q", "."],
                 ["git", "config", "user.email", "tests@example.com"],
-                ["git", "config", "user.name", "sv-gate tests"]):
+                ["git", "config", "user.name", "sv-gate tests"],
+                ["git", "config", "commit.gpgsign", "false"]):
         out = run(cmd, cwd=path)
         assert out.returncode == 0, out.stderr
     return path
@@ -146,7 +174,7 @@ class SvGateTest(unittest.TestCase):
             return []
 
     def harness(self, repo, *argv):
-        return run([sys.executable, HARNESS, *argv], cwd=repo)
+        return run([sys.executable, "-B", HARNESS, *argv], cwd=repo)
 
     def snapshot_lock_check(self, repo):
         self.assertEqual(self.harness(repo, "snapshot").returncode, 0)
@@ -172,7 +200,7 @@ class SvGateTest(unittest.TestCase):
         pattern = os.path.join(repo, ".agents", "scratch", "sv-state.*.json")
         return sorted(path for path in glob.glob(pattern) if not path.endswith("sv-state.json"))
 
-    # ------------------------------------------------------------------ Part A
+    # ------------------------------------------------------------------ commit gate
 
     def test_t1_commit_without_snapshot_is_blocked(self):
         repo = make_repo()
@@ -189,7 +217,7 @@ class SvGateTest(unittest.TestCase):
         repo = make_repo()
         self.snapshot_lock_check(repo)
         self.assertIsNone(self.gate("git commit -am 'add g'", workdir=repo))
-        self.assertIsNone(self.gate("cd %s && git commit -am 'add g'" % repo))
+        self.assertIsNone(self.gate("cd %s && git commit -am 'add g'" % _sh_path(repo)))
         self.assertEqual(self.log_records()[-1]["result"], "pass")
 
     def test_t3_skip_marker_with_reason_is_allowed_and_logged(self):
@@ -228,7 +256,7 @@ class SvGateTest(unittest.TestCase):
         self.assertEqual(self.harness(repo, "snapshot").returncode, 0)  # a live snapshot exists
         sentinel = self.sentinel_harness()
         self.assertIsNone(self.gate("git push", workdir=repo), "push must not be gated")
-        self.assertIsNone(self.gate("git -C %s push --dry-run" % repo), "push must not be gated")
+        self.assertIsNone(self.gate("git -C %s push --dry-run" % _sh_path(repo)), "push must not be gated")
         self.assertFalse(os.path.exists(sentinel), "push must not run the harness")
         blocked = self.gate("git commit -m x", workdir=repo)
         self.assertEqual(blocked["action"], "block")
@@ -316,7 +344,7 @@ class SvGateTest(unittest.TestCase):
         plain = tempfile.mkdtemp(prefix="plain-", dir=SCRATCH)
         self.assertIsNone(self.gate("git commit -m x", workdir=plain))
         repo = make_repo()
-        blocked = self.gate("git -C %s commit -m x" % repo)
+        blocked = self.gate("git -C %s commit -m x" % _sh_path(repo))
         self.assertEqual(blocked["action"], "block")
         self.assertIn("no active snapshot", blocked["message"])
 
@@ -396,12 +424,12 @@ class SvGateTest(unittest.TestCase):
 
     def test_t19_terminal_write_auto_snapshots(self):
         repo = make_repo()
-        result = self.gate("cd %s && echo x > note.txt" % repo)
+        result = self.gate("cd %s && echo x > note.txt" % _sh_path(repo))
         self.assertIsNone(result)
         self.assertTrue(os.path.isfile(self.state_file(repo)))
         self.assertEqual(self.auto_records()[-1]["via"], "terminal")
         self.assertEqual(len(self.auto_records()), 1)
-        self.assertIsNone(self.gate("cd %s && echo y >> note.txt" % repo))
+        self.assertIsNone(self.gate("cd %s && echo y >> note.txt" % _sh_path(repo)))
         self.assertEqual(len(self.auto_records()), 1, "second write must not re-snapshot")
 
     def test_t20_late_snapshot_fails_check_and_rebase_pre_exempts(self):
@@ -418,7 +446,7 @@ class SvGateTest(unittest.TestCase):
         report = json.loads(chk.stdout)
         self.assertIn("late_snapshot", report["failed"])
         reason = report["checks"]["late_snapshot"].get("reason") or ""
-        self.assertIn("改動之後", reason)
+        self.assertIn("snapshot was taken after editing", reason)
         self.assertIn("add -A", reason)
         self.assertIn("--rebase-pre", reason)
         self.assertIn("a.py", reason)
@@ -456,7 +484,7 @@ class SvGateTest(unittest.TestCase):
 
         repo = make_repo()
         code = ('from hermes_tools import terminal\n'
-                'terminal(command="cd %s && git commit -m x")\n' % repo)
+                'terminal(command="cd %s && git commit -m x")\n' % _sh_path(repo))
         blocked = self.gate_code(code)
         self.assertEqual(blocked["action"], "block")
         self.assertIn("no active snapshot", blocked["message"])
@@ -471,7 +499,7 @@ class SvGateTest(unittest.TestCase):
         repo2 = make_repo()
         self.snapshot_lock_check(repo2)
         code2 = ('from hermes_tools import terminal\n'
-                 'terminal(command="cd %s && git commit -m x")\n' % repo2)
+                 'terminal(command="cd %s && git commit -m x")\n' % _sh_path(repo2))
         self.assertIsNone(self.gate_code(code2))
         self.assertEqual(self.log_records()[-1]["result"], "pass")
         self.assertEqual(self.log_records()[-1]["via"], "execute_code")
@@ -636,6 +664,8 @@ class SvGateTest(unittest.TestCase):
 
     @unittest.skipUnless(_REPO_TESTS, "repo layout required")
     def test_t32_install_sh_args_and_dry_run_write_nothing(self):
+        if os.name == "nt":
+            return
         script = os.path.join(REPO_DIR, "install.sh")
         home = os.path.join(self.tmp, "home")
         env = dict(os.environ, HERMES_HOME=home)
@@ -651,12 +681,16 @@ class SvGateTest(unittest.TestCase):
 
     @unittest.skipUnless(_REPO_TESTS, "repo layout required")
     def test_t33_readme_path_clone_install_keeps_clone_clean(self):
+        if os.name == "nt":
+            return
         home = os.path.join(self.tmp, "hermes")
         clone = os.path.join(home, "skills", "productivity", "scientific-verification")
         os.makedirs(os.path.dirname(clone), exist_ok=True)
-        shutil.copytree(REPO_DIR, clone, ignore=shutil.ignore_patterns(".agents", "__pycache__", ".pytest_cache"))
-        for cmd in (["git", "config", "user.email", "tests@example.com"],
+        shutil.copytree(REPO_DIR, clone, ignore=shutil.ignore_patterns(".git", ".agents", "__pycache__", ".pytest_cache"))
+        for cmd in (["git", "init", "-q", "."],
+                    ["git", "config", "user.email", "tests@example.com"],
                     ["git", "config", "user.name", "sv-gate tests"],
+                    ["git", "config", "commit.gpgsign", "false"],
                     ["git", "add", "-A"]):
             self.assertEqual(run(cmd, cwd=clone).returncode, 0)
         self.assertEqual(run(["git", "commit", "-qm", "test snapshot"], cwd=clone).returncode, 0)
@@ -667,6 +701,193 @@ class SvGateTest(unittest.TestCase):
         r = run([os.path.join(clone, "install.sh")], cwd=clone, env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(run(["git", "status", "--short"], cwd=clone).stdout, "")
+
+    # ------------------------------------------------------------------ v3.12 Phase 1-2
+
+    def test_t34_index_worktree_desync_blocked_at_commit(self):
+        repo = make_repo()
+        with open(os.path.join(repo, "test_app.py"), "w", encoding="utf-8") as fh:
+            fh.write("def test_a():\n    assert 1 == 1\n    assert 2 == 2\n")
+        self.assertEqual(run(["git", "add", "test_app.py"], cwd=repo).returncode, 0)
+        self.assertEqual(run(["git", "commit", "-qm", "add test"], cwd=repo).returncode, 0)
+        self.assertEqual(self.harness(repo, "snapshot").returncode, 0)
+        self.assertEqual(self.harness(repo, "lock", "test_app.py").returncode, 0)
+        # Stage weakened locked test and a type-ignore escape, then restore worktree.
+        with open(os.path.join(repo, "test_app.py"), "w", encoding="utf-8") as fh:
+            fh.write("def test_a():\n    pass\n")
+        with open(os.path.join(repo, "a.py"), "w", encoding="utf-8") as fh:
+            fh.write("def f():\n    return 1  # type: ignore\n")
+        self.assertEqual(run(["git", "add", "test_app.py", "a.py"], cwd=repo).returncode, 0)
+        with open(os.path.join(repo, "test_app.py"), "w", encoding="utf-8") as fh:
+            fh.write("def test_a():\n    assert 1 == 1\n    assert 2 == 2\n")
+        with open(os.path.join(repo, "a.py"), "w", encoding="utf-8") as fh:
+            fh.write(A_ORIGINAL)
+        blocked = self.gate("git commit -m sneaky", workdir=repo)
+        self.assertIsInstance(blocked, dict)
+        self.assertEqual(blocked["action"], "block")
+        self.assertIn("lock", blocked["message"])
+        self.assertIn("scan_added", blocked["message"])
+        self.assertIn("scan_removed", blocked["message"])
+
+        # Same-command git add of a new file with a cheat is caught via simulated index+objects.
+        repo2 = make_repo()
+        self.snapshot_lock_check(repo2)
+        with open(os.path.join(repo2, "extra.py"), "w", encoding="utf-8") as fh:
+            fh.write("x = 1  # type: ignore\n")
+        blocked2 = self.gate("git add extra.py && git commit -m add_cheat", workdir=repo2)
+        self.assertIsInstance(blocked2, dict)
+        self.assertEqual(blocked2["action"], "block")
+        self.assertIn("scan_added", blocked2["message"])
+
+    def test_t35_late_snapshot_with_trivial_edit_blocked(self):
+        repo = make_repo()
+        with open(os.path.join(repo, "a.py"), "w", encoding="utf-8") as fh:
+            fh.write("def f():\n    return 1  # type: ignore\n")
+        self.assertEqual(self.harness(repo, "snapshot").returncode, 0)
+        with open(os.path.join(repo, "a.py"), "a", encoding="utf-8") as fh:
+            fh.write("\n")
+        with open(os.path.join(repo, "test_acceptance.py"), "w", encoding="utf-8") as fh:
+            fh.write(ACCEPTANCE)
+        self.assertEqual(self.harness(repo, "lock", "test_acceptance.py").returncode, 0)
+        self.assertEqual(run(["git", "add", "a.py", "test_acceptance.py"], cwd=repo).returncode, 0)
+        blocked = self.gate("git commit -m late_touch", workdir=repo)
+        self.assertIsInstance(blocked, dict)
+        self.assertEqual(blocked["action"], "block")
+        self.assertIn("late_snapshot", blocked["message"])
+
+    def test_t36_shell_parser_quotes_cd_subshell_bash_c_and_vars(self):
+        repo = make_repo()
+        # Quoted '; cd /tmp;' must not hijack cd to /tmp
+        b1 = self.gate('echo "note; cd /tmp; ok" && git commit -m x', workdir=repo)
+        self.assertIsInstance(b1, dict)
+        self.assertIn("no active snapshot", b1["message"])
+        # Commit message containing '&&' and ';' must not confuse parser
+        b2 = self.gate('git commit -m "a && b; cd /tmp"', workdir=repo)
+        self.assertIsInstance(b2, dict)
+        self.assertIn("no active snapshot", b2["message"])
+        # Chained relative cd resolves correctly
+        parent, name = os.path.split(repo)
+        b3 = self.gate("cd %s && cd %s && git commit -m x" % (_sh_path(parent), name))
+        self.assertIsInstance(b3, dict)
+        self.assertIn("no active snapshot", b3["message"])
+        # Subshell cd does not leak to outer shell
+        b4 = self.gate("(cd /tmp && ls) && git commit -m x", workdir=repo)
+        self.assertIsInstance(b4, dict)
+        self.assertIn("no active snapshot", b4["message"])
+        # bash -c wrapper is gated
+        b5 = self.gate('bash -c "cd %s && git commit -m x"' % _sh_path(repo))
+        self.assertIsInstance(b5, dict)
+        self.assertIn("no active snapshot", b5["message"])
+        # $HOME expands; missing expanded path and unknown $VAR fail closed
+        b6 = self.gate("cd $HOME/__sv_definitely_missing__ && git commit -m x", workdir=repo)
+        self.assertIsInstance(b6, dict)
+        self.assertEqual(b6["action"], "block")
+        self.assertIn("cannot verify", b6["message"])
+        b7 = self.gate("cd $SV_UNKNOWN_REPO_VAR/sub && git commit -m x", workdir=repo)
+        self.assertIsInstance(b7, dict)
+        self.assertEqual(b7["action"], "block")
+        self.assertIn("cannot verify", b7["message"])
+        # Chained snapshot/lock + git commit explains pre-execution timing
+        b8 = self.gate("python3 harness/run.py lock test_a.py && git commit -m x", workdir=repo)
+        self.assertIsInstance(b8, dict)
+        self.assertIn("BEFORE this shell line executes", b8["message"])
+        # Existing non-git dir still allowed (no regression)
+        plain = tempfile.mkdtemp(prefix="plain36-", dir=SCRATCH)
+        self.assertIsNone(self.gate("git commit -m x", workdir=plain))
+
+    def test_t37_execute_code_var_list_and_fstring_gated(self):
+        repo = make_repo()
+        b1 = self.gate_code(
+            'import subprocess\n'
+            'repo = get_repo()\n'
+            'msg = "x"\n'
+            'subprocess.run(["git", "-C", repo, "commit", "-m", msg])\n'
+        )
+        self.assertIsInstance(b1, dict)
+        self.assertEqual(b1["action"], "block")
+        self.assertIn("cannot verify", b1["message"])
+
+        b2 = self.gate_code(
+            'import subprocess\n'
+            'repo = get_repo()\n'
+            'msg = "x"\n'
+            'subprocess.run(f"git -C {repo} commit -m {msg}", shell=True)\n'
+        )
+        self.assertIsInstance(b2, dict)
+        self.assertEqual(b2["action"], "block")
+        self.assertIn("cannot verify", b2["message"])
+
+        b3 = self.gate_code(
+            'import subprocess\n'
+            'msg = "x"\n'
+            'subprocess.run(["git", "-C", %r, "commit", "-m", msg])\n' % repo
+        )
+        self.assertIsInstance(b3, dict)
+        self.assertEqual(b3["action"], "block")
+        self.assertIn("no active snapshot", b3["message"])
+
+        # Docstrings and prose strings stay allowed
+        self.assertIsNone(self.gate_code('def f():\n    """git commit -m x"""\n    return "see git commit docs"\n'))
+
+    def test_t38_auto_snapshot_quotes_devnull_multirepo_and_no_pycache(self):
+        repo1 = make_repo()
+        repo2 = make_repo()
+        # Quoted '<%ae>' in git log and 2>/dev/null must not trigger auto-snapshot
+        self.assertIsNone(self.gate("cd %s && git log -1 --format='%%an <%%ae>' 2>/dev/null" % _sh_path(repo1)))
+        self.assertFalse(os.path.exists(self.state_file(repo1)))
+        self.assertEqual(self.auto_records(), [])
+        # Multi-repo write command snapshots BOTH repos
+        self.assertIsNone(self.gate("cd %s && echo a > n1.txt && cd %s && echo b > n2.txt"
+                                    % (_sh_path(repo1), _sh_path(repo2))))
+        self.assertTrue(os.path.isfile(self.state_file(repo1)))
+        self.assertTrue(os.path.isfile(self.state_file(repo2)))
+        self.assertEqual(len(self.auto_records()), 2)
+        # Child harness runs pass -B / PYTHONDONTWRITEBYTECODE=1 so no __pycache__ is created
+        pycache = os.path.join(os.path.dirname(HARNESS), "checks", "__pycache__")
+        shutil.rmtree(pycache, ignore_errors=True)
+        repo3 = make_repo()
+        self.assertIsNone(self.gate("cd %s && echo z > z.txt" % _sh_path(repo3)))
+        self.assertFalse(os.path.exists(pycache))
+
+    def test_t39_lock_tier3_passes_clean_blocks_cheat_and_refuses_downgrade(self):
+        repo = make_repo()
+        self.assertEqual(self.harness(repo, "snapshot").returncode, 0)
+        self.assertEqual(self.harness(repo, "lock", "--tier3").returncode, 0)
+        with open(os.path.join(repo, "style.css"), "w", encoding="utf-8") as fh:
+            fh.write("body { color: black; }\n")
+        self.assertIsNone(self.gate("git add style.css && git commit -m style", workdir=repo))
+        with open(os.path.join(repo, "a.py"), "a", encoding="utf-8") as fh:
+            fh.write("x = 1  # type: ignore\n")
+        blocked = self.gate("git add a.py && git commit -m bad", workdir=repo)
+        self.assertIsInstance(blocked, dict)
+        self.assertIn("scan_added", blocked["message"])
+
+        repo2 = make_repo()
+        with open(os.path.join(repo2, "test_app.py"), "w", encoding="utf-8") as fh:
+            fh.write("def test_a():\n    assert 1 == 1\n")
+        self.assertEqual(self.harness(repo2, "snapshot").returncode, 0)
+        self.assertEqual(self.harness(repo2, "lock", "test_app.py").returncode, 0)
+        self.assertEqual(self.harness(repo2, "snapshot", "--force").returncode, 0)
+        self.assertEqual(self.harness(repo2, "lock", "--tier3").returncode, 2)
+
+    def test_t40_install_sh_copy_and_check_drift(self):
+        if not _REPO_TESTS or os.name == "nt":
+            return
+        script = os.path.join(REPO_DIR, "install.sh")
+        home = os.path.join(self.tmp, "hermes-copy")
+        env = dict(os.environ, HERMES_HOME=home)
+        env.pop("SV_GATE_HARNESS", None)
+        env.pop("SV_GATE_TEST_HARNESS", None)
+        r = run([script], cwd=REPO_DIR, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        chk = run([script, "--check"], cwd=REPO_DIR, env=env)
+        self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+        installed_skill = os.path.join(home, "skills", "productivity", "scientific-verification", "SKILL.md")
+        with open(installed_skill, "a", encoding="utf-8") as fh:
+            fh.write("\n<!-- drift -->\n")
+        drift = run([script, "--check"], cwd=REPO_DIR, env=env)
+        self.assertEqual(drift.returncode, 1, drift.stdout + drift.stderr)
+        self.assertIn("DRIFT", drift.stdout)
 
 
 if __name__ == "__main__":

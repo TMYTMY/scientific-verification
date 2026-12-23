@@ -2,6 +2,43 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
+## v3.12.0
+
+### Fixed — harness & sv-gate integrity bypasses, shell/AST parsing, and English unification
+
+- **Stale snapshot auto-archive**: `run.py snapshot` auto-archives a valid snapshot from an earlier `HEAD`/`UNBORN`
+  instead of exiting with `StateExists`; same-`HEAD` overwrite is still refused, and corrupt JSON exits `2` without
+  archiving or overwriting.
+- **Index-vs-worktree desync**: `commit-set.json` now passes `"objects"` alongside `"index"`. `verify_lock`,
+  `scanners.scan`, and `manifest` (`inspect` + `_template_index_drift`) inspect staged/simulated index blobs so
+  weakened locked tests, added cheats, or template edits cannot slip through by restoring the worktree.
+- **`late_snapshot` post-snapshot edits**: any non-exempt pre-snapshot dirty or untracked file included in the commit
+  fails `late_snapshot` even if touched again after `snapshot`.
+- **Relock & lock bounds**: `verify_relock` fails with `dropped-lock-file` if a previously locked file is omitted after
+  `snapshot --force`; `cmd_lock` rejects outside-repo (`..`) and harness state files, resolves relative `--repo` paths
+  cleanly, and `auto_lock_paths` normalizes backslashes on Windows.
+- **Persisted `--tier3`**: `snapshot --tier3` and `lock --tier3` persist pure Tier 3 state, refused after a prior
+  `LOCK`/`lock_history` or when Tier 1 manifest paths change.
+- **`sv-gate` shell/AST/auto-snapshot hardening**: quote- and subshell-aware shell splitting (`$(...)`, backticks,
+  `(...)`, `sh/bash/zsh/dash -c`), sequential `cd`/`pushd`/`popd` and static local var expansion, fail-closed dynamic
+  or uncreated repo paths, chained `snapshot`/`lock` pre-execution note, AST variable-list/f-string/concat/format
+  coverage in `execute_code`, quote- and `/dev/null`-aware multi-repo auto-snapshot, and `-B` /
+  `PYTHONDONTWRITEBYTECODE=1` on child harness calls.
+- **English unification**: removed remaining Chinese/Cantonese phrases from `SKILL.md` frontmatter and `late_snapshot`
+  reason text.
+- **Hygiene, installer & CI**: added root `.gitignore` (never ignoring `.agents/`); hardened `install.sh` (`PYTHON`
+  override, `-B`, expanded skip lists, orphan directory pruning, `weight.py` step); made `test_sv_gate.py` clean up
+  temp dirs on exit, disable `commit.gpgsign`, normalize Windows shell paths, and skip POSIX installer tests on
+  Windows; added cross-platform `.github/workflows/ci.yml` (Ubuntu 3.8 & 3.12 `--meta`, macOS, Windows); added
+  `sc_weight_budget` to `selftest`.
+- **Docs & token headroom**: aligned Tier 2 rules (`Gate 1 or Gate 2`, 3-line short Task Card) across `SKILL.md`,
+  `references/coding.md`, and `README.md`; cleaned stale `Part A` labels and updated `sv-gate/README.md` and
+  `BACKTEST.md`; trimmed `SKILL.md`, `coding.md`, and `data.md` for >= 100 tokens of budget headroom.
+- **Tests**: fixed `test_t33` for clean checkouts (ignore `.git`, `git init` before committing); added 6 selftest
+  scenarios, meta mutants `M55`–`M60`, and plugin tests `T34`–`T40`.
+
+`selftest` 96/96, 0/40, 129/129 scenarios; `selftest --meta`: 60/60. 37 plugin tests.
+
 ## v3.11.1
 
 ### Fixed — v3.11.0 regressions and commit-gate holes

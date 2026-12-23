@@ -14,7 +14,7 @@ MANIFEST = ".agents/verification-templates/tier1-scope.md"
 TEMPLATES = ".agents/verification-templates"
 
 
-def inspect(root, is_git=True):
+def inspect(root, is_git=True, commit_set=None):
     reasons, prefixes, approver = [], [], None
     data = gitio.read_bytes(root, MANIFEST)
     if data is None:
@@ -25,8 +25,9 @@ def inspect(root, is_git=True):
     elif gitio.head(root) is None:
         reasons.append("HEAD is unborn")
     else:
-        tracked = gitio.git(root, "ls-files", "--error-unmatch", "--", MANIFEST, ok=(0, 1)).returncode == 0
-        dirty = gitio.git(root, "status", "--porcelain=v1", "-z", "--", MANIFEST).stdout.strip(b"\0")
+        idx_env = gitio.index_env(root, commit_set)
+        tracked = gitio.git(root, "ls-files", "--error-unmatch", "--", MANIFEST, ok=(0, 1), env=idx_env).returncode == 0
+        dirty = gitio.git(root, "status", "--porcelain=v1", "-z", "--", MANIFEST, env=idx_env).stdout.strip(b"\0")
         if not tracked:
             reasons.append("untracked")
         if dirty:
@@ -102,6 +103,38 @@ def template_drift(root, is_git, before):
     return bad
 
 
+def _template_index_drift(root, is_git, before, commit_set=None):
+    """Detect template edits staged in the index while the worktree still matches the snapshot."""
+    if not is_git:
+        return []
+    old = (before or {}).get("templates") or {}
+    idx_env = gitio.index_env(root, commit_set)
+    idx = {}
+    out_ls = gitio.git(root, "ls-files", "-s", "-z", "--", TEMPLATES, env=idx_env).stdout
+    for item in gitio.split_z(out_ls):
+        if "\t" not in item:
+            continue
+        meta, rel = item.split("\t", 1)
+        parts = meta.split()
+        if len(parts) >= 2:
+            idx[rel] = parts[1]
+    bad = []
+    for p in sorted(set(old) | set(idx)):
+        rec = old.get(p) or {}
+        wt_now = gitio.file_sha(root, p)
+        was_wt = rec.get("wt")
+        if wt_now != was_wt:
+            continue  # already handled by worktree template_drift
+        if p in idx:
+            if p not in old:
+                bad.append((p, "added (index)"))
+            elif idx[p] != was_wt:
+                bad.append((p, "changed (index)"))
+        elif rec.get("head") is not None and was_wt is not None:
+            bad.append((p, "removed (index)"))
+    return bad
+
+
 def snapshot_view(root, is_git):
     d = inspect(root, is_git)
     d["present"] = os.path.exists(os.path.join(root, *MANIFEST.split("/")))
@@ -109,8 +142,8 @@ def snapshot_view(root, is_git):
     return d
 
 
-def check(root, is_git, state, changed, renamed):
-    now = inspect(root, is_git)
+def check(root, is_git, state, changed, renamed, commit_set=None):
+    now = inspect(root, is_git, commit_set=commit_set)
     before = (state or {}).get("manifest")
     res = dict(now)
     res["status"] = "pass"
@@ -119,6 +152,10 @@ def check(root, is_git, state, changed, renamed):
         res["reasons"] = now["reasons"] + ["manifest was clean at snapshot and changed during the task: "
                                            "the manifest belongs to the human; propose the change instead"]
     for p, kind in template_drift(root, is_git, before):
+        res["status"] = "fail"
+        res["reasons"] = list(res["reasons"]) + ["verification template %s during the task: %s (the directory "
+                                                 "belongs to the human; propose the change instead)" % (kind, p)]
+    for p, kind in _template_index_drift(root, is_git, before, commit_set=commit_set):
         res["status"] = "fail"
         res["reasons"] = list(res["reasons"]) + ["verification template %s during the task: %s (the directory "
                                                  "belongs to the human; propose the change instead)" % (kind, p)]

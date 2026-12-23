@@ -29,16 +29,41 @@ class NoState(RuntimeError):
     """An operation needs an existing snapshot and there is none."""
 
 
+class CorruptState(RuntimeError):
+    """The state file exists but cannot be parsed as a JSON object."""
+
+
 def state_path(root):
     return os.path.join(root, *STATE_REL.split("/"))
+
+
+def archive_state(root):
+    """Rename sv-state.json to sv-state.<UTC stamp>.json (with suffix on collision); never deletes."""
+    src = state_path(root)
+    if not os.path.isfile(src):
+        return None
+    stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
+    folder = os.path.dirname(src)
+    dest = os.path.join(folder, "sv-state.%s.json" % stamp)
+    counter = 1
+    while os.path.exists(dest):
+        dest = os.path.join(folder, "sv-state.%s.%d.json" % (stamp, counter))
+        counter += 1
+    os.replace(src, dest)
+    return dest
 
 
 def load(root):
     try:
         with open(state_path(root), encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
     except FileNotFoundError:
         return None
+    except (OSError, ValueError) as exc:
+        raise CorruptState("%s is unreadable (%s); left in place as evidence" % (STATE_REL, exc))
+    if not isinstance(data, dict):
+        raise CorruptState("%s is invalid JSON object; left in place as evidence" % STATE_REL)
+    return data
 
 
 def save(root, state):
@@ -94,6 +119,12 @@ def snapshot(root, is_git, force=False):
     """Record BASE, PRE_STATUS, PRE_HASHES. Never resets, stashes, reverts or cleans anything."""
     history = []
     prev = load(root)
+    if prev is not None and not force and is_git and isinstance(prev, dict):
+        prev_head = prev.get("head")
+        cur_head = gitio.head(root) or UNBORN
+        if isinstance(prev_head, str) and prev_head.strip() and prev_head.strip() != cur_head:
+            archive_state(root)
+            prev = None
     if prev is not None and not force:
         raise StateExists("%s already exists: re-snapshotting would discard LOCK and pre-change records. "
                           "Use `snapshot --rebase-pre` to re-record pre-change state while keeping LOCK, or "
@@ -146,6 +177,7 @@ def digest(entries):
 
 def auto_lock_paths(root, files):
     """Runner/fixture config that can defeat a locked acceptance file: conftest.py up to the root, runner config."""
+    files = [f.replace("\\", "/").replace(os.sep, "/") for f in files]
     out, dirs = [], set()
     for f in files:
         d = os.path.dirname(f)
@@ -207,11 +239,15 @@ def lock(root, state, files):
     return new, []
 
 
-def verify_lock(root, state, tier3=False):
+def verify_lock(root, state, tier3=False, commit_set=None):
     entries = (state or {}).get("lock") or {}
     history = (state or {}).get("lock_history") or []
+    is_tier3 = bool(tier3 or (state and state.get("tier3")))
     if not entries:
-        if tier3:
+        if is_tier3:
+            if history:
+                return dict(status="fail", reason="tier3 is not allowed after a prior LOCK was discarded in lock_history",
+                            digest=None, files=0, mismatch=[], relocks=history)
             return dict(status="skip", reason="no LOCK recorded (--tier3: pure Tier 3 has no acceptance)",
                         digest=None, files=0, mismatch=[], relocks=history)
         return dict(status="fail", reason="no LOCK recorded (run `lock <acceptance files>`; "
@@ -221,6 +257,32 @@ def verify_lock(root, state, tier3=False):
         now = gitio.file_sha(root, p)
         if now != sha:
             bad.append(dict(path=p, locked=sha[:12], now=(now or "<missing>")[:12]))
+    if state and state.get("git"):
+        idx_env = gitio.index_env(root, commit_set)
+        try:
+            if gitio.head(root):
+                staged_changed = set(gitio.split_z(
+                    gitio.git(root, "diff", "--cached", "--name-only", "-z", "HEAD", env=idx_env).stdout))
+            else:
+                staged_changed = set(gitio.split_z(gitio.git(root, "ls-files", "-z", env=idx_env).stdout))
+            must_match = (staged_changed | set((commit_set or {}).get("paths") or [])) & set(entries)
+            if must_match:
+                raw = gitio.git(root, "ls-files", "-s", "-z", "--", *sorted(must_match), env=idx_env).stdout
+                idx_shas = {}
+                for item in gitio.split_z(raw):
+                    meta, path = item.split("\t", 1)
+                    idx_shas[path] = meta.split()[1]
+                already = {b["path"] for b in bad}
+                for p in sorted(must_match):
+                    if p in already:
+                        continue
+                    idx_now = idx_shas.get(p)
+                    if idx_now != entries[p]:
+                        bad.append(dict(path=p, locked=entries[p][:12], now=(idx_now or "<deleted>")[:12],
+                                        source="index"))
+        except gitio.GitError as exc:
+            return dict(status="fail", reason="cannot verify index LOCK: %s" % exc,
+                        digest=digest(entries), files=len(entries), mismatch=bad, relocks=history)
     return dict(status="fail" if bad else "pass", digest=digest(entries), files=len(entries), mismatch=bad,
                 relocks=history)
 
@@ -228,8 +290,9 @@ def verify_lock(root, state, tier3=False):
 def verify_relock(root, state):
     """Compare stored old LOCK contents in lock_history against the current locked files.
 
-    Deletion-style weakening only (removed assertions/cases, added skips/escape lines); a predicate rewrite such as
-    ``== 1`` -> ``>= 0`` is not caught. Entries without stored content (pre-v3.11.1 states) are skipped.
+    Deletion-style weakening only (removed assertions/cases, added skips/escape lines, or dropped locked files);
+    a predicate rewrite such as ``== 1`` -> ``>= 0`` is not caught. Entries without stored content (pre-v3.11.1
+    states) are skipped.
     """
     history = (state or {}).get("lock_history") or []
     current = (state or {}).get("lock") or {}
@@ -248,6 +311,10 @@ def verify_relock(root, state):
                 full = os.path.join(dirpath, name)
                 rel = os.path.relpath(full, base).replace(os.sep, "/")
                 if rel not in current:
+                    checked.append("%s:%s" % (old, rel))
+                    violations.append(dict(path=rel, old=old, hits=[dict(
+                        path=rel, from_path=rel, old_line=1, rule="dropped-lock-file",
+                        text="previously locked file omitted from current LOCK")]))
                     continue
                 with open(full, "rb") as fh:
                     old_text = gitio.decode(fh.read())
@@ -263,8 +330,8 @@ def verify_relock(root, state):
         return dict(status="fail", checked=len(checked), skipped=skipped, violations=violations,
                     reason="lock_history old content vs current locked file: removal-style weakening in "
                            + ", ".join(v["path"] for v in violations)
-                           + " (removed assertions/cases or added skips/escape lines; predicate rewrites are not "
-                             "detected)")
+                           + " (removed assertions/cases, dropped locked files, or added skips/escape lines; "
+                             "predicate rewrites are not detected)")
     if not checked:
         return dict(status="skip", checked=0, skipped=skipped, violations=[],
                     reason="no stored lock_history content to compare")
@@ -272,15 +339,16 @@ def verify_relock(root, state):
 
 
 def verify_late(root, state, commit_set=None):
-    """Files the commit will include whose index content still equals the snapshot PRE record.
+    """Files the commit will include that were already dirty or untracked at snapshot time.
 
-    With no ``commit_set`` only staged files are checked. A ``commit_set`` JSON (``paths``, optional ``all`` and
-    ``index``) narrows or widens the set and compares INDEX blobs (``ls-files -s``), not the worktree sha.
+    With no ``commit_set`` only staged files are checked. A ``commit_set`` JSON (``paths``, optional ``all``,
+    ``index``, and ``objects``) narrows or widens the set and compares INDEX blobs (``ls-files -s``), not the
+    worktree sha. Any non-exempt pre-snapshot dirty or untracked file included in the commit fails even if
+    further edited after snapshot, because the pre-snapshot diff was absorbed into BASE.
     """
     if not state or not state.get("git"):
         return dict(status="skip", reason="no git snapshot", violations=[])
-    index_file = (commit_set or {}).get("index")
-    env = {"GIT_INDEX_FILE": index_file} if index_file else None
+    env = gitio.index_env(root, commit_set)
     try:
         if commit_set is None:
             candidates = set(gitio.split_z(gitio.git(root, "diff", "--cached", "--name-only", "-z").stdout))
@@ -316,23 +384,25 @@ def verify_late(root, state, commit_set=None):
     for p, rec in sorted(pre_dirty.items()):
         if p in exempt or p not in candidates:
             continue
-        want = rec.get("pre")
+        want, head_sha = rec.get("pre"), rec.get("head")
         now = index_shas.get(p, "<deleted>")
-        if want and want != "<deleted>" and now == want:
+        if want and want != "<deleted>" and (now == want or (now != "<deleted>" and now != head_sha)):
             bad.append(dict(path=p, sha=now[:12], source="pre_dirty"))
+        elif want == "<deleted>" and now == "<deleted>" and head_sha is not None:
+            bad.append(dict(path=p, sha="<deleted>", source="pre_dirty"))
     for p, sha in sorted(pre_hashes.items()):
         if p in exempt or p in pre_dirty or p not in candidates:
             continue
         now = index_shas.get(p, "<deleted>")
-        if sha and sha != "<deleted>" and now == sha:
-            bad.append(dict(path=p, sha=sha[:12], source="pre_hashes"))
+        if sha and sha != "<deleted>" and now != "<deleted>":
+            bad.append(dict(path=p, sha=now[:12], source="pre_hashes"))
     if bad:
         return dict(status="fail", violations=bad, exempt=sorted(exempt),
                     reason="late_snapshot: content of "
                            + ", ".join(b["path"] for b in bad)
-                           + " still equals the snapshot PRE record — either pre-existing user WIP was picked up "
-                             "by `git add -A` / `git commit -a`, or snapshot 喺改動之後先影 (snapshot taken after "
-                             "editing). Remedies: run `snapshot` before editing; if a human edited during a wait, "
+                           + " includes edits recorded before the snapshot (PRE record) — either pre-existing user "
+                             "WIP was picked up by `git add -A` / `git commit -a`, or the snapshot was taken after "
+                             "editing. Remedies: run `snapshot` before editing; if a human edited during a wait, "
                              "run `snapshot --rebase-pre`.")
     return dict(status="pass", violations=[], exempt=sorted(exempt))
 

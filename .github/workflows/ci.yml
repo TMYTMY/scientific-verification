@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.8"
+            meta: false
+            installer: true
+          - os: ubuntu-latest
+            python: "3.12"
+            meta: true
+            installer: true
+          - os: macos-latest
+            python: "3.12"
+            meta: false
+            installer: true
+          - os: windows-latest
+            python: "3.12"
+            meta: false
+            installer: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Token weight budget
+        run: python -B harness/weight.py
+      - name: Harness selftest
+        if: ${{ !matrix.meta }}
+        run: python -B harness/run.py selftest
+      - name: Harness selftest with meta mutants
+        if: ${{ matrix.meta }}
+        run: python -B harness/run.py selftest --meta
+      - name: sv-gate plugin tests
+        run: python -B -m unittest -v hermes-plugin/sv-gate/tests/test_sv_gate.py
+      - name: Installer copy and drift check
+        if: ${{ matrix.installer }}
+        shell: bash
+        run: |
+          TMP_H="$(mktemp -d)"
+          trap 'rm -rf "$TMP_H"' EXIT
+          HERMES_HOME="$TMP_H" ./install.sh
+          HERMES_HOME="$TMP_H" ./install.sh --check

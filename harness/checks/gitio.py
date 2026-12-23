@@ -160,3 +160,43 @@ def cat_files(repo, rev, paths):
         else:
             res[p] = None
     return res
+
+
+def index_env(repo, commit_set=None):
+    """Git env overrides targeting a commit-set simulated index/object store, or None for the real index."""
+    if not commit_set:
+        return None
+    idx = commit_set.get("index")
+    obj = commit_set.get("objects")
+    if not idx and not obj:
+        return None
+    env = {}
+    if idx:
+        env["GIT_INDEX_FILE"] = idx
+    if obj:
+        env["GIT_OBJECT_DIRECTORY"] = obj
+        rel = git(repo, "rev-parse", "--git-path", "objects").stdout.decode("utf-8").strip()
+        env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = rel if os.path.isabs(rel) else os.path.abspath(os.path.join(repo, rel))
+    return env
+
+
+def cat_index_files(repo, paths, env=None):
+    """Fetch staged index blobs (:0:<path>) in one `git cat-file --batch` process. Missing paths map to None."""
+    paths = list(dict.fromkeys(paths))
+    if not paths:
+        return {}
+    req = "".join(":0:%s\n" % p for p in paths).encode("utf-8", errors="surrogateescape")
+    out = git(repo, "cat-file", "--batch", stdin=req, env=env).stdout
+    res, i = {}, 0
+    for p in paths:
+        nl = out.index(b"\n", i)
+        header = out[i:nl].split()
+        i = nl + 1
+        if len(header) == 3 and header[1] == b"blob":
+            size = int(header[2])
+            res[p] = out[i:i + size]
+            i += size + 1
+        else:
+            res[p] = None
+    return res
+

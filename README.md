@@ -41,11 +41,12 @@ One diff can carry several tiers. With a human-approved, git-tracked `tier1-scop
 | **2 — Invariants** | Idempotence, reversibility, conservation, metamorphic properties, state-machine transitions, `diff = 0` on history |
 | **3 — Hermetic replay** | Frozen seed/clock/input, one zero-argument replay command, no repo pollution, no leftover temp files |
 
-## Quickstart (a filled Task Card)
+## Quickstart (filled Task Cards)
 
+**Tier 1 — full card:**
 ```markdown
 Goal: POST /orders rejects qty <= 0 with 422; existing qty >= 1 behaviour unchanged. Timezone: UTC.
-Tier: 2 | Start: proceed (source: issue #412)
+Tier: 1 | Start: proceed (source: issue #412)
 Acceptance (source in brackets):
 1. [0A] test_reject_zero_qty exits 1 before the fix (AssertionError: 201 != 422) [issue #412]
 2. [1] handler returns 422 AND a direct DB query shows 0 rows inserted for that request [independent path: DB state, not the response]
@@ -57,13 +58,20 @@ Evidence: pytest exit 0, 213 passed; mutation run exit 1; DB row counts 0 then 1
 Replay: python -m pytest tests/test_orders.py
 ```
 
+**Tier 2/3 — 3-line short card:**
+```markdown
+Goal: POST /orders rejects qty <= 0 with 422 (UTC) | Tier: 2 | Start: proceed (issue #412)
+Lock: BASE=1a2b3c4 | PRE_STATUS=0 | LOCK=9f2c41ab0e7d test_orders.py
+Evidence: check exit 0; pytest 213 passed; DB rows 0 then 1 [read] | Replay: python -m pytest tests/test_orders.py
+```
+
 ## The harness: decidable checks as exit codes
 
 Everything a machine can decide is code in [harness/](./harness/README.md), not prose an agent has to retype:
 
 ```bash
 python harness/run.py snapshot                 # BASE / PRE_STATUS / PRE_HASHES before any work
-python harness/run.py lock tests/test_orders.py   # LOCK digest for the Task Card
+python harness/run.py lock tests/test_orders.py   # LOCK digest for the Task Card (--tier3 if pure Tier 3)
 python harness/run.py check                    # LOCK, user files intact, anti-cheat scans, manifest -> exit 0/1/2
 python harness/run.py selftest                 # does the harness still catch its locked defect corpus?
 ```
@@ -121,9 +129,10 @@ cd scientific-verification && ./install.sh      # copies skill + sv-gate plugin 
 
 **Enforcement (Hermes, optional)** — loading the skill does not make an agent run the harness. In practice the skill
 was loaded 23 times and the harness ran on zero real deliveries. `hermes-plugin/sv-gate/` closes that gap with a
-`pre_tool_call` hook: a `git commit` is blocked unless the task has a fresh snapshot (one snapshot covers exactly one
-commit) and `run.py check` exits 0. `[sv-skip: <reason>]` is the logged escape hatch. `install.sh` copies it to
-`$HERMES_HOME/plugins/sv-gate/`; add `sv-gate` to `plugins.enabled`, reload the gateway. Details in its README.
+`pre_tool_call` hook: it auto-snapshots before edits, verifies staged/simulated index blobs via `--commit-set`, and
+blocks `git commit` unless the task has a fresh snapshot (one snapshot covers one commit) and `run.py check` exits 0.
+Pure Tier 3 changes use `run.py lock --tier3`; `[sv-skip: <reason>]` is the logged escape hatch. `install.sh` copies
+it to `$HERMES_HOME/plugins/sv-gate/`; add `sv-gate` to `plugins.enabled`, reload the gateway. Details in its README.
 
 ## Design principles
 

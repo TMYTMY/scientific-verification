@@ -93,6 +93,8 @@ def _load_commit_set(path):
         return None, _die("--commit-set: all must be a boolean")
     if "index" in data and not isinstance(data["index"], str):
         return None, _die("--commit-set: index must be a string")
+    if "objects" in data and not isinstance(data["objects"], str):
+        return None, _die("--commit-set: objects must be a string")
     return data, 0
 
 
@@ -100,14 +102,17 @@ def cmd_snapshot(args):
     root, is_git = _root(args)
     try:
         st = lock.rebase_pre(root, is_git) if args.rebase_pre else lock.snapshot(root, is_git, force=args.force)
-    except (lock.StateExists, lock.NoState) as e:
+    except (lock.StateExists, lock.NoState, lock.CorruptState) as e:
         return _die(str(e))
+    if getattr(args, "tier3", False):
+        st["tier3"] = True
     st["manifest"] = manifest.snapshot_view(root, is_git)
     lock.save(root, st)
     base = st["base"] or "N/A"
     out = dict(base=base, base_kind=st.get("base_kind", "N/A"), pre_status=len(st["pre_status"]),
                pre_hashes=len(st["pre_hashes"]), pre_dirty=len(st.get("pre_dirty") or {}),
                scratch_excluded=st["excluded"], manifest=st["manifest"]["state"], state_file=lock.STATE_REL,
+               tier3=bool(st.get("tier3")),
                relock=st.get("lock_history") or [], pre_history=st.get("pre_history") or [])
     _emit(args, out, "BASE=%s (%s) | PRE_STATUS=%d (PRE_HASHES %d, PRE_DIRTY %d) | scratch excluded=%s | manifest=%s"
           % (base[:12], out["base_kind"], out["pre_status"], out["pre_hashes"], out["pre_dirty"],
@@ -117,12 +122,41 @@ def cmd_snapshot(args):
 
 def cmd_lock(args):
     root, is_git = _root(args)
-    st = lock.load(root)
+    try:
+        st = lock.load(root)
+    except lock.CorruptState as e:
+        return _die(str(e))
     if st is None:
         return _die("no snapshot: run `snapshot` first (Gate 0A step 1 comes before the lock)")
-    files = [os.path.relpath(os.path.abspath(f), root) for f in args.files]
+    if getattr(args, "tier3", False):
+        if args.files:
+            return _die("--tier3 takes no files (pure Tier 3 has no Gate 0A acceptance file)")
+        if st.get("lock") or st.get("lock_history"):
+            return _die("cannot set --tier3: a LOCK was already recorded in this task")
+        st["tier3"] = True
+        lock.save(root, st)
+        _emit(args, dict(lock=None, tier3=True, files={}), "LOCK=N/A (tier3 recorded in state)")
+        return 0
+    if not args.files:
+        return _die("lock requires acceptance file(s), or --tier3 for pure Tier 3")
+    cwd = os.path.abspath(os.getcwd())
+    try:
+        in_root = os.path.commonpath([cwd, root]) == root
+    except ValueError:
+        in_root = False
+    norm_files = []
+    for f in args.files:
+        abs_f = os.path.abspath(f) if (os.path.isabs(f) or in_root) else os.path.abspath(os.path.join(root, f))
+        norm_files.append(os.path.relpath(abs_f, root).replace(os.sep, "/"))
+    outside = [p for p in norm_files if p == ".." or p.startswith("../") or os.path.isabs(p)]
+    if outside:
+        return _die("path outside repository: %s" % ", ".join(outside))
+    reserved = [p for p in norm_files if p == lock.STATE_REL or p.startswith(lock.LOCK_CONTENT_REL + "/")]
+    if reserved:
+        return _die("cannot lock harness state file: %s" % ", ".join(reserved))
+    files = norm_files
     auto = [] if args.no_auto else lock.auto_lock_paths(root, files)
-    missing = [p for p in files if not os.path.isfile(os.path.join(root, p))]
+    missing = [p for p in files if not os.path.isfile(os.path.join(root, *p.split("/")))]
     if missing:
         return _die("path not found: %s" % ", ".join(missing))
     dig, _ = lock.lock(root, st, files + auto)
@@ -136,7 +170,10 @@ def cmd_lock(args):
 def cmd_check(args):
     t_all = time.perf_counter()
     root, is_git = _root(args)
-    st = lock.load(root)
+    try:
+        st = lock.load(root)
+    except lock.CorruptState as e:
+        return _die(str(e))
     checks = {}
     commit_set = None
     if args.commit_set:
@@ -145,7 +182,7 @@ def cmd_check(args):
             return code
 
     t0 = time.perf_counter()
-    checks["lock"] = lock.verify_lock(root, st, tier3=args.tier3)
+    checks["lock"] = lock.verify_lock(root, st, tier3=args.tier3, commit_set=commit_set)
     checks["lock"]["ms"] = _ms(t0)
 
     t0 = time.perf_counter()
@@ -177,7 +214,7 @@ def cmd_check(args):
             return _die("no snapshot and no --base: run `snapshot` before starting, or pass --base <rev>")
         try:
             res = scanners.scan(root, base, pre_hashes=pre, include_docs=args.include_docs, exclude=args.exclude,
-                                head_fallback=head_fallback)
+                                head_fallback=head_fallback, commit_set=commit_set)
         except gitio.GitError as e:
             return _die(str(e))
     else:
@@ -197,8 +234,15 @@ def cmd_check(args):
     checks["worktree"] = wt
 
     t0 = time.perf_counter()
-    checks["manifest"] = manifest.check(root, is_git, st, res["changed"], res["renamed"])
+    checks["manifest"] = manifest.check(root, is_git, st, res["changed"], res["renamed"], commit_set=commit_set)
     checks["manifest"]["ms"] = _ms(t0)
+    if ((args.tier3 or (st and st.get("tier3")))
+            and checks["lock"]["status"] == "skip"
+            and checks["manifest"].get("tier1_changed")):
+        checks["lock"] = dict(
+            status="fail", reason="tier3 is not allowed when Tier 1 manifest paths changed",
+            digest=None, files=0, mismatch=[], relocks=(st or {}).get("lock_history") or [],
+            ms=checks["lock"]["ms"])
 
     failed = [k for k, v in checks.items() if v["status"] == "fail"]
     report = dict(harness=VERSION, repo=root, base=(args.base or (st or {}).get("base") or "N/A"),
@@ -295,6 +339,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("snapshot", help="record BASE / PRE_STATUS / PRE_HASHES before any work")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--tier3", action="store_true", help="record pure Tier 3 (no LOCK required) in snapshot state")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--force", action="store_true",
                    help="re-take a snapshot over an existing one; a discarded LOCK is recorded in lock_history "
@@ -302,8 +347,9 @@ def main(argv=None):
     g.add_argument("--rebase-pre", action="store_true",
                    help="re-record pre-change state (human edited the worktree meanwhile); LOCK is kept")
     p = sub.add_parser("lock", help="fingerprint acceptance files (Gate 0A LOCK)")
-    p.add_argument("files", nargs="+")
+    p.add_argument("files", nargs="*")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--tier3", action="store_true", help="record pure Tier 3 (LOCK=N/A) in snapshot state")
     p.add_argument("--no-auto", action="store_true", help="do not also lock conftest.py / runner config that can "
                    "override the locked files")
     p = sub.add_parser("check", help="run every decidable delivery check")
@@ -312,7 +358,7 @@ def main(argv=None):
     p.add_argument("--base", help="compare against this revision instead of the snapshot BASE")
     p.add_argument("--paths", nargs="+", help="scan these files/dirs whole (no-git or explicit mode)")
     p.add_argument("--commit-set", metavar="FILE", help="JSON file with the files the commit will include "
-                   "({\"paths\": [...], optional \"all\": bool, \"index\": path}); compares INDEX blobs")
+                   "({\"paths\": [...], optional \"all\": bool, \"index\": path, \"objects\": path}); compares INDEX blobs")
     p.add_argument("--include-docs", action="store_true", help="also scan .md/.rst/.txt prose files")
     p.add_argument("--exclude", action="append", default=[], metavar="GLOB",
                    help="skip paths matching GLOB (reported in the output; every exclusion needs a reason)")

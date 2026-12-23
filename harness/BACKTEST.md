@@ -23,8 +23,9 @@ python -B harness/run.py selftest --meta
   the same pass, so the "same author" caveat above still applies to how each probe was phrased. Run against the
   v3.7.2 harness the extended corpus scores 73 / 96 caught and 8 / 40 false alarms: every audit defect was missed.
   The `harness` rows below are the current harness.
-- **No real delivery has been scanned yet.** The false-alarm rate on real diffs is unknown. The figure to collect
-  next is false alarms per real `check` run; ten or more runs are needed before quoting one.
+- **Production deliveries:** 24+ real commits have passed through `sv-gate` enforcement in production (surfacing
+  `# noqa: E402` in new tests, which now carry a fix hint), though a multi-repo false-alarm benchmark study has not yet
+  been published.
 
 ## Detection
 
@@ -70,8 +71,10 @@ What the v3.6 cases found in v3.5.1, by kind:
 
 ## Harness mutation score
 
-`selftest --meta`: **54 / 54** harness mutants killed (39 before v3.9.1 added nine self-description mutants; six
-more in v3.11.1 cover `--commit-set`, relock storage/comparison, unborn HEAD and scan-removed forms). Each re-introduces a historical or plausible defect into a
+`selftest --meta`: **60 / 60** harness mutants killed (39 before v3.9.1 added nine self-description mutants; six
+more in v3.11.1 cover `--commit-set`, relock storage/comparison, unborn HEAD and scan-removed forms; six more in
+v3.12.0 cover stale auto-archival, index verification, `late_snapshot` post-snapshot edits, dropped relock files and
+`--tier3` downgrade guard). Each re-introduces a historical or plausible defect into a
 copy of the harness (the `as any as` lookahead, UTF-16 as binary, CRLF-normalised LOCK, manifest checked without the
 index, BASE from HEAD on a dirty tree, Python `//` as a comment, untracked files dropped, and so on). One mutant,
 dropping `core.quotepath=false`, survived the first run and turned out to be equivalent: every path-carrying git call
@@ -90,7 +93,10 @@ sentence, and one that skips `sc_docs_counts` altogether. Each is killed by `sc_
 last guard exists because a mutant which only relaxes the missing-sentence branch changes nothing while every
 sentence is present — the same kind of equivalent as `core.quotepath` — so `M43` deletes a sentence instead of
 weakening the branch. `M49`–`M54` add v3.11.1 regression mutants: `--commit-set` ignored, relock walking nothing,
-relock contents not stored, `UNBORN` recorded as null, and scan-removed skip/case forms dropped.
+relock contents not stored, `UNBORN` recorded as null, and scan-removed skip/case forms dropped. `M55`–`M60` add
+v3.12.0 regression mutants: stale auto-archive off, `verify_lock` index check skipped, `scanners.scan` index delta
+skipped, `verify_late` post-snapshot edit allowed, `verify_relock` dropped file ignored, and `--tier3` after
+`lock_history` allowed.
 
 ## Speed
 

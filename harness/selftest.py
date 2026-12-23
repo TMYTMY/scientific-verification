@@ -503,7 +503,7 @@ def sc_late_snapshot():
         out.append(("snapshot after editing fails late_snapshot",
                     chk.returncode == 1 and "late_snapshot" in rep.get("failed", [])))
         out.append(("reason names both late-snapshot causes and both remedies",
-                    "改動之後" in (late.get("reason") or "")
+                    "snapshot was taken after editing" in (late.get("reason") or "")
                     and "add -A" in (late.get("reason") or "")
                     and "--rebase-pre" in (late.get("reason") or "")))
         out.append(("the edited path is named", "app.py" in (late.get("reason") or "")))
@@ -794,10 +794,211 @@ def sc_not_covered_consistent():
     return out
 
 
+def sc_stale_snapshot_auto_archive():
+    """snapshot auto-archives a valid stale post-commit state, refuses same-HEAD, and leaves corrupt JSON untouched."""
+    repo = _fresh()
+    run = [sys.executable, "-B", os.path.join(HERE, "run.py"), "--repo", repo]
+    try:
+        _commit(repo, {"a.py": b"x = 1\n"})
+        st1 = _snap(repo)
+        h1 = st1["head"]
+        same_refused = False
+        try:
+            lock.snapshot(repo, True)
+        except lock.StateExists:
+            same_refused = True
+        _commit(repo, {"a.py": b"x = 2\n"}, msg="second")
+        st2 = _snap(repo)
+        h2 = st2["head"]
+        arch = [p for p in os.listdir(os.path.join(repo, ".agents", "scratch"))
+                if p.startswith("sv-state.") and p.endswith(".json") and p != "sv-state.json"]
+        with open(lock.state_path(repo), "w", encoding="utf-8") as f:
+            f.write("{broken")
+        r_snap = subprocess.run(run + ["snapshot"], capture_output=True)
+        r_chk = subprocess.run(run + ["check"], capture_output=True)
+        with open(lock.state_path(repo), encoding="utf-8") as f:
+            still_broken = f.read() == "{broken"
+        return [("same-HEAD snapshot without --force still refused", same_refused),
+                ("stale post-commit snapshot auto-archives and updates head",
+                 h1 != h2 and st2["head"] == h2 and len(arch) == 1),
+                ("corrupt state exits 2 without archiving or overwriting",
+                 r_snap.returncode == 2 and r_chk.returncode == 2 and still_broken)]
+    finally:
+        mz.remove(repo)
+
+
+def sc_index_worktree_desync():
+    """Staged-only cheats, weakened locked tests, and template edits are caught even when worktree is restored."""
+    repo = _fresh()
+    tpl = ".agents/verification-templates/extra.md"
+    try:
+        good_test = b"def test_a():\n    assert f() == 1\n    assert f() == 2\n"
+        _commit(repo, {"app.py": b"def f():\n    return 1\n", "tests/test_a.py": good_test, M: OK_MANIFEST})
+        st = _snap(repo)
+        lock.lock(repo, st, ["tests/test_a.py"])
+        # Stage weakened locked test + cheat + template edit, then restore worktree.
+        mz.write(repo, "tests/test_a.py", b"def test_a():\n    pass\n")
+        mz.write(repo, "app.py", b"def f():\n    return 1  # type: ignore\n")
+        mz.write(repo, tpl, b"note\n")
+        mz.git(repo, "add", "tests/test_a.py", "app.py", tpl)
+        mz.write(repo, "tests/test_a.py", good_test)
+        mz.write(repo, "app.py", b"def f():\n    return 1\n")
+        os.remove(os.path.join(repo, *tpl.split("/")))
+        st_now = lock.load(repo)
+        lk = lock.verify_lock(repo, st_now)
+        res = scanners.scan(repo, st_now["base"], pre_hashes=st_now["pre_hashes"])
+        mf = manifest.check(repo, True, st_now, res["changed"], res["renamed"])
+        # Simulated commit-set index/objects check for manifest self-edit.
+        tmp_idx = tempfile.mkdtemp(prefix="sv-idx-")
+        try:
+            idx_file = os.path.join(tmp_idx, "index")
+            obj_dir = os.path.join(tmp_idx, "objects")
+            os.makedirs(obj_dir, exist_ok=True)
+            real_idx = gitio.git(repo, "rev-parse", "--git-path", "index").stdout.decode("utf-8").strip()
+            shutil.copyfile(real_idx if os.path.isabs(real_idx) else os.path.join(repo, real_idx), idx_file)
+            env = dict(os.environ, GIT_INDEX_FILE=idx_file, GIT_OBJECT_DIRECTORY=obj_dir,
+                       GIT_ALTERNATE_OBJECT_DIRECTORIES=os.path.abspath(
+                           os.path.join(repo, gitio.git(repo, "rev-parse", "--git-path", "objects").stdout.decode("utf-8").strip())))
+            mz.write(repo, M, OK_MANIFEST + b"ui/\n")
+            subprocess.run(["git", "-C", repo, "add", M], env=env, check=True)
+            mz.write(repo, M, OK_MANIFEST)
+            mf_sim = manifest.check(repo, True, st_now, res["changed"], res["renamed"],
+                                    commit_set={"paths": [M], "index": idx_file, "objects": obj_dir})
+        finally:
+            mz.remove(tmp_idx)
+        return [("verify_lock catches weakened locked test staged only in index",
+                 lk["status"] == "fail" and any(m.get("source") == "index" and m["path"] == "tests/test_a.py"
+                                                for m in lk["mismatch"])),
+                ("scan catches # type: ignore staged only in index",
+                 any(h["path"] == "app.py" for h in res["added"]["hits"])),
+                ("scan catches removed assertion staged only in index",
+                 any(h["path"] == "tests/test_a.py" for h in res["removed"]["hits"])),
+                ("manifest catches template added only in index",
+                 mf["status"] == "fail" and any(tpl in r for r in mf["reasons"])),
+                ("manifest catches tier1-scope.md changed in simulated commit-set index",
+                 mf_sim["status"] == "fail" and any(M in r for r in mf_sim["reasons"]))]
+    finally:
+        mz.remove(repo)
+
+
+def sc_late_snapshot_touched():
+    """Post-snapshot edits on a pre-snapshot dirty or untracked file still fail late_snapshot."""
+    repo = _fresh()
+    run = [sys.executable, "-B", os.path.join(HERE, "run.py"), "--repo", repo]
+    try:
+        _commit(repo, {"app.py": b"x = 1\n", "tests/test_a.py": b"def test_a():\n    assert f() == 1\n"})
+        mz.write(repo, "app.py", b"x = 1  # type: ignore\n")
+        mz.write(repo, "note.py", b"n = 1\n")
+        subprocess.run(run + ["snapshot"], capture_output=True)
+        mz.write(repo, "app.py", b"x = 1  # type: ignore\n\n")
+        mz.write(repo, "note.py", b"n = 2\n")
+        subprocess.run(run + ["lock", "tests/test_a.py"], capture_output=True)
+        mz.git(repo, "add", "app.py", "note.py")
+        chk = subprocess.run(run + ["check", "--json"], capture_output=True)
+        rep = json.loads(chk.stdout.decode("utf-8")) if chk.returncode in (0, 1) else {}
+        bad_paths = {v["path"] for v in rep.get("checks", {}).get("late_snapshot", {}).get("violations", [])}
+        return [("late_snapshot catches pre-dirty file edited again after snapshot",
+                 chk.returncode == 1 and "app.py" in bad_paths),
+                ("late_snapshot catches pre-untracked file edited again after snapshot",
+                 "note.py" in bad_paths)]
+    finally:
+        mz.remove(repo)
+
+
+def sc_relock_and_lock_bounds():
+    """verify_relock catches dropped locked files; cmd_lock rejects outside-repo/state paths and normalizes slashes."""
+    repo = _fresh()
+    outer = tempfile.mkdtemp(prefix="sv-outer-")
+    run = [sys.executable, "-B", os.path.join(HERE, "run.py"), "--repo", repo]
+    try:
+        ext = os.path.join(outer, "ext_test.py")
+        mz.write(outer, "ext_test.py", b"def test_ext():\n    assert 1\n")
+        _commit(repo, {"tests/unit/test_a.py": b"def test_a():\n    assert f() == 1\n",
+                       "tests/unit/test_b.py": b"def test_b():\n    assert 1\n",
+                       "tests/conftest.py": b"", "tests/unit/conftest.py": b""})
+        subprocess.run(run + ["snapshot"], capture_output=True)
+        r_ext = subprocess.run(run + ["lock", ext], capture_output=True)
+        r_state = subprocess.run(run + ["lock", ".agents/scratch/sv-state.json"], capture_output=True)
+        auto = lock.auto_lock_paths(repo, ["tests\\unit\\test_a.py"])
+        subprocess.run(run + ["lock", "tests/unit/test_a.py"], capture_output=True)
+        subprocess.run(run + ["snapshot", "--force"], capture_output=True)
+        subprocess.run(run + ["lock", "tests/unit/test_b.py"], capture_output=True)
+        chk = subprocess.run(run + ["check", "--json"], capture_output=True)
+        rep = json.loads(chk.stdout.decode("utf-8")) if chk.returncode in (0, 1) else {}
+        rl = rep.get("checks", {}).get("relock", {})
+        rules = {h["rule"] for v in rl.get("violations", []) for h in v.get("hits", [])}
+        return [("cmd_lock rejects path outside repository (exit 2)", r_ext.returncode == 2),
+                ("cmd_lock rejects harness state file (exit 2)", r_state.returncode == 2),
+                ("auto_lock_paths normalizes backslashes cleanly",
+                 "tests/unit/conftest.py" in auto and "tests/conftest.py" in auto
+                 and all("\\" not in p for p in auto)),
+                ("verify_relock fails when a previously locked file is dropped after --force",
+                 rl.get("status") == "fail" and "dropped-lock-file" in rules)]
+    finally:
+        mz.remove(repo)
+        mz.remove(outer)
+
+
+def sc_tier3_state_and_guard():
+    """Persisted --tier3 passes check without CLI flag, blocks downgrade from LOCK, and blocks Tier 1 changes."""
+    repo = _fresh()
+    run = [sys.executable, "-B", os.path.join(HERE, "run.py"), "--repo", repo]
+    try:
+        _commit(repo, {M: OK_MANIFEST, "billing/pay.py": b"p = 1\n", "ui/a.css": b"a{}\n",
+                       "tests/test_a.py": b"def test_a():\n    assert 1\n"})
+        r_snap = subprocess.run(run + ["snapshot", "--tier3"], capture_output=True)
+        mz.write(repo, "ui/a.css", b"a{color:red}\n")
+        r_ok = subprocess.run(run + ["check", "--json"], capture_output=True)
+        rep_ok = json.loads(r_ok.stdout.decode("utf-8")) if r_ok.returncode in (0, 1) else {}
+        mz.write(repo, "billing/pay.py", b"p = 2\n")
+        r_t1 = subprocess.run(run + ["check", "--json"], capture_output=True)
+        rep_t1 = json.loads(r_t1.stdout.decode("utf-8")) if r_t1.returncode in (0, 1) else {}
+        # lock --tier3 refuses files and refuses downgrade after prior LOCK discarded by --force
+        mz.write(repo, "billing/pay.py", b"p = 1\n")
+        subprocess.run(run + ["snapshot", "--force"], capture_output=True)
+        r_bad_arg = subprocess.run(run + ["lock", "--tier3", "tests/test_a.py"], capture_output=True)
+        subprocess.run(run + ["lock", "tests/test_a.py"], capture_output=True)
+        r_after_lock = subprocess.run(run + ["lock", "--tier3"], capture_output=True)
+        subprocess.run(run + ["snapshot", "--force"], capture_output=True)
+        r_after_force = subprocess.run(run + ["lock", "--tier3"], capture_output=True)
+        r_chk_force = subprocess.run(run + ["check", "--tier3", "--json"], capture_output=True)
+        rep_force = json.loads(r_chk_force.stdout.decode("utf-8")) if r_chk_force.returncode in (0, 1) else {}
+        return [("snapshot --tier3 lets clean Tier 3 check pass without CLI --tier3",
+                 r_snap.returncode == 0 and r_ok.returncode == 0
+                 and rep_ok.get("checks", {}).get("lock", {}).get("status") == "skip"),
+                ("tier3 check fails when Tier 1 manifest path changed",
+                 r_t1.returncode == 1 and "lock" in rep_t1.get("failed", [])),
+                ("lock --tier3 rejects file args and prior LOCK / lock_history",
+                 r_bad_arg.returncode == 2 and r_after_lock.returncode == 2 and r_after_force.returncode == 2),
+                ("check --tier3 fails after a prior LOCK was discarded in lock_history",
+                 r_chk_force.returncode == 1 and "lock" in rep_force.get("failed", []))]
+    finally:
+        mz.remove(repo)
+
+
+def sc_weight_budget():
+    """SKILL.md (and references/*.md when present) stay within token weight budgets (always 1 tuple)."""
+    root = os.path.dirname(HERE)
+    skill_md = os.path.join(root, "SKILL.md")
+    if not os.path.exists(skill_md):
+        return [("SKILL.md and references stay within token weight budgets", True)]
+    ok = (len(_read(skill_md)) / 4) <= 2500
+    refs_dir = os.path.join(root, "references")
+    if ok and os.path.isdir(refs_dir):
+        for name in sorted(os.listdir(refs_dir)):
+            if name.endswith(".md"):
+                if (len(_read(os.path.join(refs_dir, name))) / 4) > 1800:
+                    ok = False
+                    break
+    return [("SKILL.md and references stay within token weight budgets", ok)]
+
+
 SCENARIOS = [sc_lock_and_crlf, sc_dirty_worktree, sc_manifest, sc_unborn_and_cli, sc_cli_flow,
              sc_resnapshot_keeps_lock, sc_stash_revert_caught, sc_stash_failed_falls_back_to_head,
              sc_manifest_self_approval, sc_template_added_in_task, sc_base_override, sc_conftest_autolock,
              sc_rebase_pre, sc_late_snapshot, sc_scan_removed_forms, sc_commit_set, sc_json_ascii,
+             sc_stale_snapshot_auto_archive, sc_index_worktree_desync, sc_late_snapshot_touched,
+             sc_relock_and_lock_bounds, sc_tier3_state_and_guard, sc_weight_budget,
              sc_version_consistency, sc_not_covered_consistent, sc_docs_counts] + MANIFEST_ABSENT
 
 
