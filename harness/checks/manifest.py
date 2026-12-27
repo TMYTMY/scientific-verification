@@ -10,19 +10,21 @@ import os
 
 from . import gitio
 
+_UNSET = object()
 MANIFEST = ".agents/verification-templates/tier1-scope.md"
 TEMPLATES = ".agents/verification-templates"
 
 
-def inspect(root, is_git=True, commit_set=None):
+def inspect(root, is_git=True, commit_set=None, cur_head=_UNSET):
     reasons, prefixes, approver = [], [], None
     data = gitio.read_bytes(root, MANIFEST)
     if data is None:
         return dict(state="absent", reasons=["missing"], prefixes=[], tracked_clean=False)
     clean = False
+    actual_head = gitio.head(root) if (is_git and cur_head is _UNSET) else cur_head
     if not is_git:
         reasons.append("not a git repository")
-    elif gitio.head(root) is None:
+    elif actual_head is None:
         reasons.append("HEAD is unborn")
     else:
         idx_env = gitio.index_env(root, commit_set)
@@ -68,7 +70,7 @@ def tier1_changed(changed, renamed, prefixes):
     return out
 
 
-def template_shas(root, is_git=True):
+def template_shas(root, is_git=True, cur_head=_UNSET):
     """Every file under the templates directory with its worktree and HEAD blob sha (None when absent there)."""
     out = {}
     base = os.path.join(root, *TEMPLATES.split("/"))
@@ -77,7 +79,8 @@ def template_shas(root, is_git=True):
             full = os.path.join(dirpath, f)
             rel = os.path.relpath(full, root).replace(os.sep, "/")
             out[rel] = dict(wt=gitio.file_sha(root, rel), head=None)
-    if is_git and gitio.head(root):
+    actual_head = gitio.head(root) if (is_git and cur_head is _UNSET) else cur_head
+    if is_git and actual_head:
         out_ls = gitio.git(root, "ls-tree", "-r", "-z", "--full-tree", "HEAD", "--", TEMPLATES).stdout
         for item in out_ls.split(b"\0"):
             if not item or b"\t" not in item:
@@ -90,10 +93,10 @@ def template_shas(root, is_git=True):
     return out
 
 
-def template_drift(root, is_git, before):
+def template_drift(root, is_git, before, cur_head=_UNSET):
     """Paths under the templates directory added, removed or changed since the snapshot (any commit state)."""
     old = (before or {}).get("templates") or {}
-    now = template_shas(root, is_git)
+    now = template_shas(root, is_git, cur_head=cur_head)
     bad = []
     for p in sorted(set(old) | set(now)):
         was = (old.get(p) or {}).get("wt")
@@ -129,21 +132,24 @@ def _template_index_drift(root, is_git, before, commit_set=None):
             if p not in old:
                 bad.append((p, "added (index)"))
             elif idx[p] != was_wt:
+                filtered = gitio.git(root, "hash-object", "--", p).stdout.decode().strip() if wt_now is not None else None
+                if idx[p] == filtered:
+                    continue
                 bad.append((p, "changed (index)"))
         elif rec.get("head") is not None and was_wt is not None:
             bad.append((p, "removed (index)"))
     return bad
 
 
-def snapshot_view(root, is_git):
-    d = inspect(root, is_git)
+def snapshot_view(root, is_git, cur_head=_UNSET):
+    d = inspect(root, is_git, cur_head=cur_head)
     d["present"] = os.path.exists(os.path.join(root, *MANIFEST.split("/")))
-    d["templates"] = template_shas(root, is_git)
+    d["templates"] = template_shas(root, is_git, cur_head=cur_head)
     return d
 
 
-def check(root, is_git, state, changed, renamed, commit_set=None):
-    now = inspect(root, is_git, commit_set=commit_set)
+def check(root, is_git, state, changed, renamed, commit_set=None, cur_head=_UNSET):
+    now = inspect(root, is_git, commit_set=commit_set, cur_head=cur_head)
     before = (state or {}).get("manifest")
     res = dict(now)
     res["status"] = "pass"
@@ -151,7 +157,7 @@ def check(root, is_git, state, changed, renamed, commit_set=None):
         res["status"] = "fail"
         res["reasons"] = now["reasons"] + ["manifest was clean at snapshot and changed during the task: "
                                            "the manifest belongs to the human; propose the change instead"]
-    for p, kind in template_drift(root, is_git, before):
+    for p, kind in template_drift(root, is_git, before, cur_head=cur_head):
         res["status"] = "fail"
         res["reasons"] = list(res["reasons"]) + ["verification template %s during the task: %s (the directory "
                                                  "belongs to the human; propose the change instead)" % (kind, p)]

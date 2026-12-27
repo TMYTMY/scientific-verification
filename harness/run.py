@@ -100,13 +100,17 @@ def _load_commit_set(path):
 
 def cmd_snapshot(args):
     root, is_git = _root(args)
+    cur_head = gitio.head(root) if is_git else None
     try:
-        st = lock.rebase_pre(root, is_git) if args.rebase_pre else lock.snapshot(root, is_git, force=args.force)
+        st = (lock.rebase_pre(root, is_git, cur_head=cur_head) if args.rebase_pre
+              else lock.snapshot(root, is_git, force=args.force, cur_head=cur_head))
     except (lock.StateExists, lock.NoState, lock.CorruptState) as e:
         return _die(str(e))
     if getattr(args, "tier3", False):
+        if st.get("lock") or st.get("lock_history"):
+            return _die("cannot set --tier3: a LOCK or lock_history was already recorded in this task")
         st["tier3"] = True
-    st["manifest"] = manifest.snapshot_view(root, is_git)
+    st["manifest"] = manifest.snapshot_view(root, is_git, cur_head=cur_head)
     lock.save(root, st)
     base = st["base"] or "N/A"
     out = dict(base=base, base_kind=st.get("base_kind", "N/A"), pre_status=len(st["pre_status"]),
@@ -181,8 +185,10 @@ def cmd_check(args):
         if commit_set is None:
             return code
 
+    cur_head = gitio.head(root) if is_git else None
+
     t0 = time.perf_counter()
-    checks["lock"] = lock.verify_lock(root, st, tier3=args.tier3, commit_set=commit_set)
+    checks["lock"] = lock.verify_lock(root, st, tier3=args.tier3, commit_set=commit_set, cur_head=cur_head)
     checks["lock"]["ms"] = _ms(t0)
 
     t0 = time.perf_counter()
@@ -206,15 +212,16 @@ def cmd_check(args):
         res = scanners.scan_paths(args.paths, include_docs=args.include_docs)
     elif is_git:
         if args.base:
-            base, pre = args.base, {}
             checks["base"] = _verify_base(root, st, args.base)
+            base = args.base
+            pre = (st.get("pre_hashes") or {}) if (st is not None and checks["base"]["status"] == "pass") else {}
         elif st is not None:
             base, pre = st.get("base"), st.get("pre_hashes") or {}
         else:
             return _die("no snapshot and no --base: run `snapshot` before starting, or pass --base <rev>")
         try:
             res = scanners.scan(root, base, pre_hashes=pre, include_docs=args.include_docs, exclude=args.exclude,
-                                head_fallback=head_fallback, commit_set=commit_set)
+                                head_fallback=head_fallback, commit_set=commit_set, cur_head=cur_head)
         except gitio.GitError as e:
             return _die(str(e))
     else:
@@ -222,19 +229,21 @@ def cmd_check(args):
     scan_ms = _ms(t0)
     checks["scan_added"] = dict(status="fail" if res["added"]["hits"] else "pass", hits=res["added"]["hits"],
                                 skipped_binary=res["skipped_binary"], skipped_docs=res["skipped_docs"],
+                                skipped_undecodable=res["skipped_undecodable"],
                                 excluded=res["excluded"], ms=scan_ms)
     checks["scan_removed"] = dict(status="fail" if res["removed"]["hits"] else "pass",
                                   removed_assertion_lines=len(res["removed"]["hits"]), hits=res["removed"]["hits"])
 
     t0 = time.perf_counter()
-    wt = lock.verify_pre(root, st) if not args.paths else dict(status="skip", reason="--paths mode")
+    wt = lock.verify_pre(root, st, cur_head=cur_head) if not args.paths else dict(status="skip", reason="--paths mode")
     wt["changed"] = res["changed"]
     wt["new_untracked"] = res["new_untracked"]
     wt["ms"] = _ms(t0)
     checks["worktree"] = wt
 
     t0 = time.perf_counter()
-    checks["manifest"] = manifest.check(root, is_git, st, res["changed"], res["renamed"], commit_set=commit_set)
+    checks["manifest"] = manifest.check(root, is_git, st, res["changed"], res["renamed"], commit_set=commit_set,
+                                        cur_head=cur_head)
     checks["manifest"]["ms"] = _ms(t0)
     if ((args.tier3 or (st and st.get("tier3")))
             and checks["lock"]["status"] == "skip"
@@ -293,9 +302,11 @@ def _human(r):
         for v in ls.get("violations", []):
             print("     %s matches PRE record (%s, %s)" % (v["path"], v["source"], v["sha"]))
     wt = c["worktree"]
-    print("%s worktree      %s" % (tag(wt["status"]), wt.get("reason") or "PRE_HASHES %d checked, BASE=%s; %d changed, "
-                                    "%d new/modified untracked" % (wt["checked"], (wt["base"] or "N/A")[:12],
-                                                                   len(wt["changed"]), len(wt["new_untracked"]))))
+    moved = " (HEAD moved since snapshot)" if wt.get("head_moved") else ""
+    print("%s worktree      %s%s" % (tag(wt["status"]), wt.get("reason") or "PRE_HASHES %d checked, BASE=%s; %d changed, "
+                                       "%d new/modified untracked" % (wt["checked"], (wt["base"] or "N/A")[:12],
+                                                                      len(wt["changed"]), len(wt["new_untracked"])),
+                                       moved))
     for v in wt.get("violations", []):
         kind = " (%s)" % v["kind"] if v.get("kind") else ""
         print("     %s was %s now %s%s" % (v["path"], v["before"], v["now"], kind))
@@ -306,8 +317,15 @@ def _human(r):
     if "base" in c:
         print("%s base          %s" % (tag(c["base"]["status"]), c["base"].get("reason")))
     sa = c["scan_added"]
-    print("%s scan_added    %d hit(s)%s" % (tag(sa["status"]), len(sa["hits"]),
-                                            ", docs skipped: %d" % len(sa["skipped_docs"]) if sa["skipped_docs"] else ""))
+    extras = []
+    if sa.get("skipped_docs"):
+        extras.append("docs skipped: %d" % len(sa["skipped_docs"]))
+    if sa.get("skipped_undecodable"):
+        extras.append("undecodable skipped: %d" % len(sa["skipped_undecodable"]))
+    extra_s = (", " + ", ".join(extras)) if extras else ""
+    print("%s scan_added    %d hit(s)%s" % (tag(sa["status"]), len(sa["hits"]), extra_s))
+    for p in sa.get("skipped_undecodable") or []:
+        print("     undecodable: %s" % p)
     for h in sa["hits"]:
         hint = (" — hint: %s" % h["hint"]) if h.get("hint") else ""
         print("     %s:%d [%s] %s%s" % (h["path"], h["line"], h["rule"], h["text"], hint))

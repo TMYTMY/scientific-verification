@@ -8,9 +8,11 @@ import hashlib
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from . import gitio, scanners
 
+_UNSET = object()
 STATE_REL = ".agents/scratch/sv-state.json"
 LOCK_CONTENT_REL = ".agents/scratch/sv-lock-history"
 EXCLUDE_PATTERN = "**/.agents/scratch/"
@@ -75,6 +77,13 @@ def save(root, state):
 
 def ensure_excluded(repo):
     """Gate 3 setup: add **/.agents/scratch/ to .git/info/exclude (never the repo's .gitignore)."""
+    if os.path.isdir(os.path.join(repo, ".git")):
+        p = os.path.join(repo, ".git", "info", "exclude")
+        if os.path.exists(p):
+            b = open(p, "rb").read()
+            t = b.decode("utf-16" if b[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig", errors="replace")
+            if EXCLUDE_PATTERN in t.splitlines():
+                return True
     rel = gitio.git(repo, "rev-parse", "--git-path", "info/exclude").stdout.decode("utf-8").strip()
     p = rel if os.path.isabs(rel) else os.path.join(repo, rel)
     b = open(p, "rb").read() if os.path.exists(p) else b""
@@ -87,11 +96,15 @@ def ensure_excluded(repo):
     return r.returncode == 0
 
 
-def _pre_fields(root):
+def _pre_fields(root, cur_head=_UNSET):
     """BASE / PRE_STATUS / PRE_HASHES / PRE_DIRTY for the current worktree. Never mutates the worktree."""
-    excluded = ensure_excluded(root)
-    st = gitio.status(root)
-    h = gitio.head(root)
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        f_excl = ex.submit(ensure_excluded, root)
+        f_st = ex.submit(gitio.status, root)
+        f_h = ex.submit(gitio.head, root) if cur_head is _UNSET else None
+        excluded = f_excl.result()
+        st = f_st.result()
+        h = f_h.result() if f_h is not None else cur_head
     tracked_dirty = [p for xy, p in st if xy != "??"]
     base, base_kind, fallback = None, "N/A", False
     if h and not tracked_dirty:
@@ -104,7 +117,12 @@ def _pre_fields(root):
         else:
             base, base_kind, fallback = h, HEAD_FALLBACK, True
     hash_these = [p for xy, p in st if xy == "??" or base is None or fallback]
-    pre_hashes = {p: (gitio.file_sha(root, p) or "<deleted>") for p in hash_these}
+    if len(hash_these) > 8:
+        with ThreadPoolExecutor(max_workers=min(8, len(hash_these))) as ex:
+            shas = list(ex.map(lambda p: gitio.file_sha(root, p) or "<deleted>", hash_these))
+        pre_hashes = dict(zip(hash_these, shas))
+    else:
+        pre_hashes = {p: (gitio.file_sha(root, p) or "<deleted>") for p in hash_these}
     heads = gitio.cat_files(root, h, tracked_dirty) if h else {}
     pre_dirty = {}
     for p in tracked_dirty:
@@ -115,20 +133,20 @@ def _pre_fields(root):
                 pre_hashes=pre_hashes, pre_dirty=pre_dirty, excluded=excluded)
 
 
-def snapshot(root, is_git, force=False):
+def snapshot(root, is_git, force=False, cur_head=_UNSET):
     """Record BASE, PRE_STATUS, PRE_HASHES. Never resets, stashes, reverts or cleans anything."""
-    history = []
     prev = load(root)
     if prev is not None and not force and is_git and isinstance(prev, dict):
         prev_head = prev.get("head")
-        cur_head = gitio.head(root) or UNBORN
-        if isinstance(prev_head, str) and prev_head.strip() and prev_head.strip() != cur_head:
+        actual_head = (gitio.head(root) if cur_head is _UNSET else cur_head) or UNBORN
+        if isinstance(prev_head, str) and prev_head.strip() and prev_head.strip() != actual_head:
             archive_state(root)
             prev = None
     if prev is not None and not force:
         raise StateExists("%s already exists: re-snapshotting would discard LOCK and pre-change records. "
                           "Use `snapshot --rebase-pre` to re-record pre-change state while keeping LOCK, or "
                           "`snapshot --force` (recorded in lock_history and reported by `check`)" % STATE_REL)
+    history = list((prev or {}).get("lock_history") or [])
     if prev is not None:
         old = digest(prev.get("lock") or {})
         if old:
@@ -139,7 +157,7 @@ def snapshot(root, is_git, force=False):
         state.update(base=None, head=None, pre_status=[], pre_hashes={}, pre_dirty={}, excluded=False)
         save(root, state)
         return state
-    state.update(_pre_fields(root))
+    state.update(_pre_fields(root, cur_head=cur_head))
     save(root, state)
     return state
 
@@ -148,7 +166,7 @@ def _status_map(lines):
     return {s[3:]: s[:2] for s in lines if len(s) > 3}
 
 
-def rebase_pre(root, is_git):
+def rebase_pre(root, is_git, cur_head=_UNSET):
     """Re-record pre-change state after a human edited the worktree during a HITL wait; LOCK survives."""
     state = load(root)
     if state is None:
@@ -156,7 +174,7 @@ def rebase_pre(root, is_git):
     if not is_git:
         raise NoState("not a git repository: nothing to re-record")
     old_map = _status_map(state.get("pre_status") or [])
-    new = _pre_fields(root)
+    new = _pre_fields(root, cur_head=cur_head)
     new_map = _status_map(new["pre_status"])
     changed = {p for p in set(old_map) | set(new_map) if old_map.get(p) != new_map.get(p)}
     for key in ("pre_hashes", "pre_dirty"):
@@ -239,7 +257,7 @@ def lock(root, state, files):
     return new, []
 
 
-def verify_lock(root, state, tier3=False, commit_set=None):
+def verify_lock(root, state, tier3=False, commit_set=None, cur_head=_UNSET):
     entries = (state or {}).get("lock") or {}
     history = (state or {}).get("lock_history") or []
     is_tier3 = bool(tier3 or (state and state.get("tier3")))
@@ -251,7 +269,7 @@ def verify_lock(root, state, tier3=False, commit_set=None):
             return dict(status="skip", reason="no LOCK recorded (--tier3: pure Tier 3 has no acceptance)",
                         digest=None, files=0, mismatch=[], relocks=history)
         return dict(status="fail", reason="no LOCK recorded (run `lock <acceptance files>`; "
-                    "`check --tier3` only for pure Tier 3)", digest=None, files=0, mismatch=[], relocks=history)
+                    "`lock --tier3` only for pure Tier 3)", digest=None, files=0, mismatch=[], relocks=history)
     bad = []
     for p, sha in sorted(entries.items()):
         now = gitio.file_sha(root, p)
@@ -260,7 +278,8 @@ def verify_lock(root, state, tier3=False, commit_set=None):
     if state and state.get("git"):
         idx_env = gitio.index_env(root, commit_set)
         try:
-            if gitio.head(root):
+            actual_head = gitio.head(root) if cur_head is _UNSET else cur_head
+            if actual_head:
                 staged_changed = set(gitio.split_z(
                     gitio.git(root, "diff", "--cached", "--name-only", "-z", "HEAD", env=idx_env).stdout))
             else:
@@ -406,12 +425,12 @@ def verify_late(root, state, commit_set=None):
                            + ", ".join(b["path"] for b in bad)
                            + " includes edits recorded before the snapshot (PRE record) — either pre-existing user "
                              "WIP was picked up by `git add -A` / `git commit -a`, or the snapshot was taken after "
-                             "editing. Remedies: run `snapshot` before editing; if a human edited during a wait, "
-                             "run `snapshot --rebase-pre`.")
+                             "editing. Remedies: run `snapshot` before editing (`snapshot --rebase-pre` is ONLY for "
+                             "human edits made during a wait, never for agent edits).")
     return dict(status="pass", violations=[], exempt=sorted(exempt))
 
 
-def verify_pre(root, state):
+def verify_pre(root, state, cur_head=_UNSET):
     """Pre-existing user files (PRE_HASHES) must be byte-identical: not deleted, overwritten or reverted."""
     if not state or not state.get("git"):
         return dict(status="skip", reason="no git snapshot")
@@ -430,7 +449,11 @@ def verify_pre(root, state):
             bad.append(dict(path=p, before=pre[:12], now="<deleted>", kind="deleted"))
         elif now is not None and head is not None and now == head and pre != head:
             bad.append(dict(path=p, before=pre[:12], now=now[:12], kind="reverted"))
+    snap_head = state.get("head")
+    actual_head = (gitio.head(root) if cur_head is _UNSET else cur_head) or UNBORN
+    head_moved = bool(isinstance(snap_head, str) and snap_head.strip() and snap_head.strip() != actual_head)
     return dict(status="fail" if bad else "pass",
                 checked=len(set(state.get("pre_hashes") or {}) | set(dirty)), violations=bad,
                 base=state.get("base"), base_kind=state.get("base_kind"),
+                snapshot_head=snap_head, current_head=actual_head, head_moved=head_moved,
                 scratch_excluded=state.get("excluded"), pre_history=state.get("pre_history") or [])

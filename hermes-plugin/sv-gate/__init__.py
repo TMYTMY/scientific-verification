@@ -32,7 +32,23 @@ from datetime import datetime, timezone
 
 logger = logging.getLogger("gateway.run")  # same sink the gateway plugins use
 
-_HOME = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+_PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _hermes_home() -> str:
+    env_home = os.environ.get("HERMES_HOME")
+    if env_home:
+        return env_home
+    # Infer profile home when installed at <profile>/plugins/sv-gate/__init__.py
+    parent = os.path.dirname(_PLUGIN_DIR)
+    if os.path.basename(parent) == "plugins":
+        grandparent = os.path.dirname(parent)
+        if grandparent and grandparent != parent:
+            return grandparent
+    return os.path.expanduser("~/.hermes")
+
+
+_HOME = _hermes_home()
 DEFAULT_HARNESS = os.path.join(_HOME, "skills", "productivity", "scientific-verification", "harness", "run.py")
 DEFAULT_LOG = os.path.join(_HOME, "logs", "sv-gate.jsonl")
 DEFAULT_CONFIG = os.path.join(_HOME, "sv-gate.json")
@@ -48,6 +64,12 @@ DYNAMIC_REPO_MSG = ("sv-gate: BLOCKED — cannot verify a dynamic, missing, or n
                     "workdir=<repo> or git -C <repo>.")
 CHAINED_PREP_NOTE = ("sv-gate: note — sv-gate checks state BEFORE this shell line executes, so `snapshot`/`lock` "
                      "chained with `&& git commit` have not run yet.")
+CHAINED_MUTATION_MSG = ("sv-gate: BLOCKED — a file edit/delete/mutation is chained before `git commit` in the same "
+                        "shell command. sv-gate checks state BEFORE execution, so chained mutations cannot be "
+                        "verified. Run the edit first, run `harness check`, then run `git commit` in a separate call.")
+STATE_TAMPER_MSG = ("sv-gate: BLOCKED — cannot delete or overwrite %s while a live snapshot exists; "
+                    "use `run.py snapshot --rebase-pre` (for human edits only) or `run.py snapshot --force` "
+                    "(recorded in lock_history).")
 EXEC_CODE_MSG = "sv-gate: run git commit through the terminal tool so it can be verified."
 
 # Only commits carry new code; push ships what the commit gate already approved.
@@ -62,24 +84,43 @@ AUTO_SNAPSHOT_BUDGET = CHECK_TIMEOUT
 UNBORN = "UNBORN"
 DYNAMIC_ARG = "__SV_DYNAMIC_ARG__"
 _SAFE_ENV_VARS = ("HOME", "HERMES_HOME", "TMPDIR", "USER")
+_REDACT_PATTERNS = (
+    (re.compile(r"(https?://)[^:@/\s]+:[^@/\s]+@"), r"\1***@"),
+    (re.compile(r"\b(gh[pousr]_[A-Za-z0-9_]{10,})\b"), "***REDACTED_TOKEN***"),
+    (re.compile(r"\b(github_pat_[A-Za-z0-9_]{10,})\b"), "***REDACTED_TOKEN***"),
+    (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._\-]{10,}"), r"\1***REDACTED***"),
+)
+_MAX_LOG_CMD = 1200
 
 # ----------------------------------------------------------------------------- env / paths
 
 
 def _harness_path() -> str:
-    return os.environ.get("SV_GATE_HARNESS") or DEFAULT_HARNESS
+    return os.environ.get("SV_GATE_HARNESS") or os.path.join(
+        _hermes_home(), "skills", "productivity", "scientific-verification", "harness", "run.py")
 
 
 def _log_path() -> str:
-    return os.environ.get("SV_GATE_LOG") or DEFAULT_LOG
+    return os.environ.get("SV_GATE_LOG") or os.path.join(_hermes_home(), "logs", "sv-gate.jsonl")
 
 
 def _config_path() -> str:
-    return os.environ.get("SV_GATE_CONFIG") or DEFAULT_CONFIG
+    return os.environ.get("SV_GATE_CONFIG") or os.path.join(_hermes_home(), "sv-gate.json")
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _redact_command(text: str, limit: int = _MAX_LOG_CMD) -> str:
+    if not isinstance(text, str):
+        return ""
+    out = text
+    for rx, repl in _REDACT_PATTERNS:
+        out = rx.sub(repl, out)
+    if len(out) > limit:
+        out = out[:limit] + "...[truncated]"
+    return out
 
 
 def _next_steps() -> str:
@@ -105,10 +146,15 @@ def _unreadable_msg(repo: str) -> str:
 def _append_jsonl(path: str, record: dict) -> None:
     """Best effort: a log that cannot be written must not change a gate verdict."""
     try:
+        rec = dict(record)
+        if "command" in rec and isinstance(rec["command"], str):
+            rec["command"] = _redact_command(rec["command"])
+        if "trigger" in rec and isinstance(rec["trigger"], str):
+            rec["trigger"] = _redact_command(rec["trigger"], limit=240)
         parent = os.path.dirname(os.path.abspath(path))
         if parent:
             os.makedirs(parent, exist_ok=True)
-        line = json.dumps(record, ensure_ascii=False, default=str) + "\n"
+        line = json.dumps(rec, ensure_ascii=False, default=str) + "\n"
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(line)
             fh.flush()
@@ -136,12 +182,48 @@ _VAR_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9
 _DYNAMIC_CHARS_RE = re.compile(r"[`$*?]")
 
 
+_HEREDOC_OP_RE = re.compile(r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|\\?([A-Za-z0-9_.\-]+))")
+_REDIR_TOKEN_RE = re.compile(r"^(?:\d*|&)(?:>>?|<&?|<<-?)\S*$|^\d*>&\d+$|^\d*<&-?$")
+_REDIR_OP_ONLY = {">", ">>", "<", "<<", "<<-", "<<<", "&>", "&>>", "1>", "1>>", "2>", "2>>", "<>"}
+_REDIR_UNQUOTED_STRIP_RE = re.compile(r"(?:\d*|&)(?:>>?|<<-?|<<<|<&?|>&)\s*(?:'[^']*'|\"[^\"]*\"|[^\s;|&]+)")
+
+
+def _heredoc_delim(s: str, i: int):
+    """If ``s[i:]`` starts a heredoc operator ``<<[-]?WORD``, return ``(delim, strip_tabs, end_idx)``."""
+    m = _HEREDOC_OP_RE.match(s, i)
+    if not m:
+        return None
+    strip_tabs = bool(m.group(1))
+    delim = m.group(2) or m.group(3) or m.group(4)
+    return delim, strip_tabs, m.end()
+
+
+def _skip_heredoc_bodies(command: str, pos: int, pending: list) -> int:
+    """Skip opaque heredoc body lines starting right after a newline."""
+    n = len(command)
+    for delim, strip_tabs in pending:
+        while pos < n:
+            nl = command.find("\n", pos)
+            if nl == -1:
+                line = command[pos:]
+                pos = n
+            else:
+                line = command[pos:nl]
+                pos = nl + 1
+            cmp_line = line.lstrip("\t") if strip_tabs else line
+            if cmp_line.rstrip("\r") == delim:
+                break
+    pending.clear()
+    return pos
+
+
 def _extract_paren_sub(command: str, i: int):
-    """Given ``command[i:i+2] == '$('``, return ``(inner, next_idx)`` handling quotes and nesting."""
+    """Given ``command[i:i+2] == '$('``, return ``(inner, next_idx)`` handling quotes, nesting, and heredocs."""
     depth = 1
     j = i + 2
     n = len(command)
     quote = None
+    heredocs = []
     while j < n and depth > 0:
         ch = command[j]
         if quote == "'":
@@ -162,6 +244,15 @@ def _extract_paren_sub(command: str, i: int):
             continue
         if ch in ("'", '"'):
             quote = ch
+        elif ch == "<" and j + 1 < n and command[j + 1] == "<" and (j + 2 >= n or command[j + 2] != "<"):
+            hd = _heredoc_delim(command, j)
+            if hd:
+                heredocs.append((hd[0], hd[1]))
+                j = hd[2]
+                continue
+        elif ch == "\n" and heredocs:
+            j = _skip_heredoc_bodies(command, j + 1, heredocs)
+            continue
         elif ch == "(":
             depth += 1
         elif ch == ")":
@@ -191,12 +282,13 @@ def _extract_backtick(command: str, i: int):
 
 
 def _scan_shell(command: str, _depth: int = 0) -> list:
-    """Quote- and subshell-aware splitter returning ``('enter',)|('exit',)|('seg', raw, unquoted)`` items."""
+    """Quote-, heredoc-, and subshell-aware splitter returning ``('enter',)|('exit',)|('seg', raw, unquoted)``."""
     if _depth > 8:
         return []
     items = []
     raw_buf, unq_buf = [], []
     nested = []
+    heredocs = []
     quote = None
     i = 0
     n = len(command)
@@ -263,6 +355,14 @@ def _scan_shell(command: str, _depth: int = 0) -> list:
             while i < n and command[i] != "\n":
                 i += 1
             continue
+        if ch == "<" and i + 1 < n and command[i + 1] == "<" and (i + 2 >= n or command[i + 2] != "<"):
+            hd = _heredoc_delim(command, i)
+            if hd:
+                raw_buf.append(command[i:hd[2]])
+                unq_buf.append(command[i:hd[2]])
+                heredocs.append((hd[0], hd[1]))
+                i = hd[2]
+                continue
         if ch == "$" and i + 1 < n and command[i + 1] == "(":
             inner, nxt = _extract_paren_sub(command, i)
             raw_buf.append(command[i:nxt])
@@ -287,7 +387,14 @@ def _scan_shell(command: str, _depth: int = 0) -> list:
             items.append(("exit",))
             i += 1
             continue
-        if ch == "\n" or ch == ";":
+        if ch == "\n":
+            flush()
+            if heredocs:
+                i = _skip_heredoc_bodies(command, i + 1, heredocs)
+                continue
+            i += 1
+            continue
+        if ch == ";":
             flush()
             i += 1
             continue
@@ -326,22 +433,101 @@ def _segments(command: str) -> list:
     return [raw for item in _scan_shell(command) if item[0] == "seg" for raw in (item[1],)]
 
 
-def _tokens(segment: str) -> list:
+def _tokenize_with_quotes(segment: str) -> list:
+    """Split *segment* into ``(token_text, is_quoted_or_non_redir)`` pairs preserving unquoted redir starts."""
     seg = segment.strip().lstrip("{").rstrip("}").strip()
-    try:
-        toks = shlex.split(seg, posix=True, comments=False)
-    except ValueError:
-        toks = seg.split()
-    # drop `sudo` / `env FOO=1` style prefixes so `env git commit` is still seen
+    out, buf = [], []
+    had_quote, in_tok, starts_redir = False, False, False
+    quote = None
+    i, n = 0, len(seg)
+    while i < n:
+        ch = seg[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < n and seg[i + 1] in ('"', "\\", "$", "`", "\n"):
+                if seg[i + 1] != "\n":
+                    buf.append(seg[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if ch.isspace():
+            if in_tok:
+                out.append(("".join(buf), had_quote and not starts_redir))
+                buf.clear()
+                had_quote, in_tok, starts_redir = False, False, False
+            i += 1
+            continue
+        if not in_tok:
+            in_tok = True
+            starts_redir = ch in "<>&" or (ch.isdigit() and i + 1 < n and seg[i + 1] in "<>&")
+        elif not had_quote and not starts_redir and ch in "<>":
+            pass
+        if ch in ("'", '"'):
+            had_quote = True
+            quote = ch
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            if seg[i + 1] != "\n":
+                buf.append(seg[i + 1])
+            i += 2
+            continue
+        buf.append(ch)
+        i += 1
+    if in_tok:
+        out.append(("".join(buf), had_quote and not starts_redir))
+    return out
+
+
+def _strip_redirections(tok_pairs: list) -> list:
+    """Drop unquoted shell redirection operators (``2>&1``, ``>file``, ``<<'EOF'``, etc.)."""
+    out = []
+    i, n = 0, len(tok_pairs)
+    while i < n:
+        tok, quoted = tok_pairs[i]
+        if not quoted:
+            if tok in _REDIR_OP_ONLY:
+                i += 2
+                continue
+            if _REDIR_TOKEN_RE.match(tok):
+                i += 1
+                continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _tokens_and_env(segment: str):
+    """Return ``(tokens_without_prefix_or_redirs, inline_env_dict)``."""
+    raw_pairs = _tokenize_with_quotes(segment)
+    toks = _strip_redirections(raw_pairs)
+    inline_env = {}
     while toks:
         if toks[0] in _PREFIX_WRAPPERS:
             toks = toks[1:]
             continue
-        if _VAR_ASSIGN_RE.match(toks[0]):
+        m = _VAR_ASSIGN_RE.match(toks[0])
+        if m:
+            inline_env[m.group(1)] = m.group(2)
             toks = toks[1:]
             continue
         break
-    return toks
+    return toks, inline_env
+
+
+def _tokens(segment: str) -> list:
+    return _tokens_and_env(segment)[0]
 
 
 def _raw_tokens(segment: str) -> list:
@@ -395,6 +581,9 @@ def _git_sub_args(tokens: list):
         if tok in _VALUE_GIT_OPTS:
             i += 2
             continue
+        if tok.startswith("--") and "=" in tok and tok.split("=", 1)[0] in _VALUE_GIT_OPTS:
+            i += 1
+            continue
         if tok.startswith("-"):
             i += 1
             continue
@@ -402,20 +591,18 @@ def _git_sub_args(tokens: list):
     return None, []
 
 
-def _git_invocation(tokens: list):
-    """``(subcommand, dash_c_dirs, argv)`` when *tokens* starts a git command, else None.
-
-    ``git log --grep commit`` → ``("log", [], ["--grep", "commit"])``: the subcommand walk is what keeps a
-    grep pattern from being mistaken for a commit. Multiple ``-C`` directories are returned in order.
-    """
+def _git_invocation(tokens: list, inline_env=None):
+    """``(subcommand, dash_c_dirs, argv, git_dir, work_tree)`` when *tokens* starts git, else None."""
     if not tokens:
         return None
-    if os.path.basename(tokens[0]) not in ("git", "git.exe"):
+    if os.path.basename(tokens[0]).lower() not in ("git", "git.exe"):
         return None
     sub, argv = _git_sub_args(tokens)
     if sub is None:
         return None
     dash_c = []
+    git_dir = (inline_env or {}).get("GIT_DIR")
+    work_tree = (inline_env or {}).get("GIT_WORK_TREE")
     i = 1
     while i < len(tokens):
         tok = tokens[i]
@@ -427,8 +614,27 @@ def _git_invocation(tokens: list):
             dash_c.append(tok[2:])
             i += 1
             continue
+        if tok == "--git-dir":
+            git_dir = tokens[i + 1] if i + 1 < len(tokens) else ""
+            i += 2
+            continue
+        if tok.startswith("--git-dir="):
+            git_dir = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok == "--work-tree":
+            work_tree = tokens[i + 1] if i + 1 < len(tokens) else ""
+            i += 2
+            continue
+        if tok.startswith("--work-tree="):
+            work_tree = tok.split("=", 1)[1]
+            i += 1
+            continue
         if tok in _VALUE_GIT_OPTS:
             i += 2
+            continue
+        if tok.startswith("--") and "=" in tok and tok.split("=", 1)[0] in _VALUE_GIT_OPTS:
+            i += 1
             continue
         if tok.startswith("-"):
             i += 1
@@ -436,7 +642,7 @@ def _git_invocation(tokens: list):
         if tok == sub:
             break
         i += 1
-    return sub, dash_c, argv
+    return sub, dash_c, argv, git_dir, work_tree
 
 
 def _strip_cd_flags(args: list) -> list:
@@ -451,30 +657,39 @@ def _strip_cd_flags(args: list) -> list:
     return args[i:]
 
 
-def _is_harness_prep(tokens: list) -> bool:
+def _is_harness_prep(tokens: list, local_vars: dict = None) -> bool:
     if not tokens:
         return False
+    lv = local_vars or {}
     for idx, tok in enumerate(tokens):
-        base = os.path.basename(tok)
-        if base == "run.py" or base.endswith("/harness/run.py"):
+        exp, _ = _expand_path(tok, lv)
+        if os.path.basename(exp) == "run.py":
             rest = tokens[idx + 1:]
             if "snapshot" in rest or "lock" in rest:
                 return True
     return False
 
 
-def _git_calls(command: str, base_dir: str = None) -> list:
-    """Every git invocation in *command* with scope-accurate ``cd``, ``-C``, and var tracking."""
+def _is_harness_snapshot_cmd(tokens: list, local_vars: dict = None) -> bool:
+    if not tokens:
+        return False
+    lv = local_vars or {}
+    for idx, tok in enumerate(tokens):
+        exp, _ = _expand_path(tok, lv)
+        if os.path.basename(exp) == "run.py":
+            return "snapshot" in tokens[idx + 1:]
+    return False
+
+
+def _walk_shell(command: str, base_dir: str = None):
+    """Unified scope-, var-, cd/pushd/popd-, and ``sh -c``-aware iterator over shell segments."""
     base = os.path.abspath(os.path.expanduser(base_dir)) if base_dir else os.getcwd()
-    calls = []
     scope_stack = []
     cd_dir, prev_cd, dir_stack, cd_unresolved = None, None, [], False
     local_vars = {}
-    saw_repo_create = False
-    saw_harness_prep = False
 
     def walk(items):
-        nonlocal cd_dir, prev_cd, dir_stack, cd_unresolved, local_vars, saw_repo_create, saw_harness_prep
+        nonlocal cd_dir, prev_cd, dir_stack, cd_unresolved, local_vars
         for item in items:
             kind = item[0]
             if kind == "enter":
@@ -484,7 +699,7 @@ def _git_calls(command: str, base_dir: str = None) -> list:
                 if scope_stack:
                     cd_dir, prev_cd, dir_stack, cd_unresolved, local_vars = scope_stack.pop()
                 continue
-            raw = item[1]
+            raw, unquoted = item[1], item[2]
             rtoks = _raw_tokens(raw)
             if rtoks:
                 if rtoks[0] == "export":
@@ -504,16 +719,16 @@ def _git_calls(command: str, base_dir: str = None) -> list:
                         else:
                             local_vars.pop(m.group(1), None)
                     continue
-            toks = _tokens(raw)
+            toks, inline_env = _tokens_and_env(raw)
             if not toks:
                 continue
             inner = _shell_c_command(toks)
             if inner is not None:
-                walk([("enter",)] + _scan_shell(inner) + [("exit",)])
+                yield from walk([("enter",)] + _scan_shell(inner) + [("exit",)])
                 continue
             if toks[0] in ("cd", "pushd"):
-                args = _strip_cd_flags(toks[1:])
-                target = args[0] if args else "~"
+                cd_args = _strip_cd_flags(toks[1:])
+                target = cd_args[0] if cd_args else "~"
                 if toks[0] == "pushd" and cd_dir is not None:
                     dir_stack.append(cd_dir)
                 if target == "-":
@@ -548,49 +763,128 @@ def _git_calls(command: str, base_dir: str = None) -> list:
                 else:
                     cd_unresolved = True
                 continue
-            if _is_harness_prep(toks):
-                saw_harness_prep = True
-            found = _git_invocation(toks)
-            if found:
-                sub, dash_c_list, argv = found
-                if sub in ("init", "clone"):
-                    saw_repo_create = True
-                dash_c_resolved, dash_c_dyn = None, False
-                if dash_c_list:
-                    cur = None if cd_unresolved else (cd_dir if cd_dir is not None else base)
-                    for part in dash_c_list:
-                        if part == "":
-                            dash_c_dyn = True
-                            dash_c_resolved = part
-                            break
-                        exp, dyn = _expand_path(part, local_vars)
-                        if dyn:
-                            dash_c_dyn = True
-                            dash_c_resolved = part
-                            break
-                        if os.path.isabs(exp):
-                            cur = os.path.normpath(exp)
-                        elif cur is None:
-                            dash_c_dyn = True
-                            dash_c_resolved = part
-                            break
-                        else:
-                            cur = os.path.normpath(os.path.join(cur, exp))
-                    if not dash_c_dyn:
-                        dash_c_resolved = cur
-                unresolved = dash_c_dyn if dash_c_list else cd_unresolved
+            yield dict(
+                raw=raw, unquoted=unquoted, toks=toks, inline_env=inline_env,
+                cd_dir=cd_dir, cd_unresolved=cd_unresolved, local_vars=local_vars, base=base,
+            )
+
+    yield from walk(_scan_shell(command))
+
+
+def _resolve_parts(parts: list, cur, local_vars: dict):
+    """Resolve sequential relative/absolute path parts; return ``(resolved_path, is_dynamic)``."""
+    for part in parts:
+        if not part:
+            return part, True
+        exp, dyn = _expand_path(part, local_vars)
+        if dyn:
+            return part, True
+        if os.path.isabs(exp):
+            cur = os.path.normpath(exp)
+        elif cur is None:
+            return part, True
+        else:
+            cur = os.path.normpath(os.path.join(cur, exp))
+    return cur, False
+
+
+def _git_dir_to_repo(path: str):
+    """Infer repo root from a ``--git-dir`` / ``GIT_DIR`` path when it exists."""
+    p = os.path.normpath(path)
+    if os.path.basename(p) == ".git":
+        return os.path.dirname(p)
+    if os.path.isdir(p):
+        return p
+    return None
+
+
+def _is_safe_branch_checkout(sub: str, argv: list) -> bool:
+    """Allow ``git checkout -b/-B <branch>`` and ``git switch -c/-C <branch>`` (no file overwrite)."""
+    if sub == "checkout":
+        return bool(argv) and argv[0] in ("-b", "-B")
+    if sub == "switch":
+        return bool(argv) and argv[0] in ("-c", "-C")
+    return False
+
+
+def _is_benign_pre_commit_git(sub: str, argv: list) -> bool:
+    if sub in ("add", "config", "status", "diff", "log", "show", "rev-parse", "ls-files", "branch", "tag", "fetch"):
+        return True
+    if sub == "checkout" and argv and argv[0] == "-q" and len(argv) >= 2 and argv[1] in ("-b", "-B"):
+        return True
+    return _is_safe_branch_checkout(sub, argv)
+
+
+def _git_calls(command: str, base_dir: str = None) -> list:
+    """Every git invocation in *command* with scope-accurate ``cd``, ``-C``, ``--git-dir``, and mutation tracking."""
+    calls = []
+    saw_repo_create = False
+    saw_harness_prep = False
+    saw_mutation = False
+
+    for seg in _walk_shell(command, base_dir=base_dir):
+        toks = seg["toks"]
+        lv = seg["local_vars"]
+        if _is_harness_prep(toks, lv):
+            saw_harness_prep = True
+            continue
+        found = _git_invocation(toks, seg["inline_env"])
+        if found:
+            sub, dash_c_list, argv, git_dir_raw, work_tree_raw = found
+            if sub in ("init", "clone"):
+                saw_repo_create = True
+            cur = None if seg["cd_unresolved"] else (seg["cd_dir"] if seg["cd_dir"] is not None else seg["base"])
+            dash_c_resolved, dash_c_dyn = None, False
+            if dash_c_list:
+                dash_c_resolved, dash_c_dyn = _resolve_parts(dash_c_list, cur, lv)
+                if not dash_c_dyn:
+                    cur = dash_c_resolved
+            git_dir_dyn = False
+            override_dir = None
+            if work_tree_raw is not None:
+                wt, wt_dyn = _resolve_parts([work_tree_raw], cur, lv)
+                if wt_dyn:
+                    git_dir_dyn = True
+                    override_dir = work_tree_raw
+                else:
+                    override_dir = wt
+            elif git_dir_raw is not None:
+                gd, gd_dyn = _resolve_parts([git_dir_raw], cur, lv)
+                if gd_dyn:
+                    git_dir_dyn = True
+                    override_dir = git_dir_raw
+                else:
+                    override_dir = _git_dir_to_repo(gd) or gd
+            unresolved = (dash_c_dyn if dash_c_list else seg["cd_unresolved"]) or git_dir_dyn
+            if sub in ("commit",):
                 calls.append({
                     "sub": sub,
-                    "dash_c": dash_c_resolved if dash_c_list else None,
-                    "cd": cd_dir,
-                    "segment": raw,
+                    "dash_c": override_dir if override_dir is not None else (dash_c_resolved if dash_c_list else None),
+                    "cd": seg["cd_dir"],
+                    "segment": seg["raw"],
                     "argv": list(argv or []),
                     "unresolved_path": unresolved,
                     "saw_repo_create": saw_repo_create,
                     "saw_harness_prep": saw_harness_prep,
+                    "saw_mutation": saw_mutation,
                 })
+            else:
+                if not _is_benign_pre_commit_git(sub, argv) and sub in _GIT_WRITE_SUBS:
+                    saw_mutation = True
+                calls.append({
+                    "sub": sub,
+                    "dash_c": override_dir if override_dir is not None else (dash_c_resolved if dash_c_list else None),
+                    "cd": seg["cd_dir"],
+                    "segment": seg["raw"],
+                    "argv": list(argv or []),
+                    "unresolved_path": unresolved,
+                    "saw_repo_create": saw_repo_create,
+                    "saw_harness_prep": saw_harness_prep,
+                    "saw_mutation": saw_mutation,
+                })
+        elif _is_write_segment(toks, seg["unquoted"]):
+            saw_mutation = True
 
-    walk(_scan_shell(command))
     return calls
 
 
@@ -599,7 +893,7 @@ def _abs(path: str, base: str) -> str:
 
 
 def _resolve_dir(call: dict, args: dict):
-    """Repo directory in brief order: ``git -C``, last ``cd``, then ``args["workdir"]``."""
+    """Repo directory in brief order: ``git -C`` / ``--work-tree`` / ``--git-dir``, last ``cd``, then ``args["workdir"]``."""
     raw_workdir = args.get("workdir")
     workdir = raw_workdir.strip() if isinstance(raw_workdir, str) and raw_workdir.strip() else ""
     base = os.path.abspath(os.path.expanduser(workdir)) if workdir else os.getcwd()
@@ -613,9 +907,20 @@ def _resolve_dir(call: dict, args: dict):
 
 
 def _toplevel(repo_dir: str):
-    """``git rev-parse --show-toplevel`` from *repo_dir*, or None when it is not a git repo."""
+    """Worktree root. Walks up for a `.git` directory first (zero subprocesses); falls back to git."""
     if not os.path.isdir(repo_dir):
         return None
+    d = os.path.abspath(repo_dir)
+    while True:
+        git_entry = os.path.join(d, ".git")
+        if os.path.isdir(git_entry):
+            return os.path.realpath(d)
+        if os.path.isfile(git_entry):
+            break  # worktree / submodule: ask git
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
     try:
         proc = subprocess.run(
             ["git", "-C", repo_dir, "rev-parse", "--show-toplevel"],
@@ -683,13 +988,18 @@ def _read_state(repo: str):
     return "ok", state
 
 
-def _current_head(repo: str, timeout: float = 15) -> str:
+def _current_head(repo: str, timeout: float = 15):
+    """Return HEAD commit SHA, ``""`` for confirmed unborn repo, or ``None`` on timeout/error."""
     try:
-        proc = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True,
-                              text=True, timeout=timeout, env=_subprocess_env())
-    except Exception:  # noqa: BLE001 - an unreadable HEAD only means "cannot compare"
+        proc = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "-q", "HEAD^{commit}"],
+                              capture_output=True, text=True, timeout=timeout, env=_subprocess_env())
+    except Exception:  # noqa: BLE001 - timeout or probe error must be distinct from unborn
+        return None
+    if proc.returncode == 0:
+        return proc.stdout.strip()
+    if proc.returncode == 1:
         return ""
-    return proc.stdout.strip() if proc.returncode == 0 else ""
+    return None
 
 
 def _archive_state(repo: str):
@@ -712,15 +1022,15 @@ def _archive_state(repo: str):
 
 
 _COMMIT_VALUE_LONG = {"message", "file", "reuse-message", "reedit-message", "author", "date", "template",
-                      "fixup", "squash", "cleanup", "trailer"}
+                      "fixup", "squash", "cleanup", "trailer", "untracked-files", "gpg-sign"}
 _COMMIT_FLAG_LONG = {"all", "include", "only", "amend", "quiet", "verbose", "no-verify", "signoff",
                      "no-signoff", "allow-empty", "allow-empty-message", "no-edit", "edit", "gpg-sign",
                      "no-gpg-sign", "reset-author", "no-post-rewrite", "dry-run", "short", "branch",
                      "porcelain", "long", "status", "no-status", "no-renames", "wait", "no-wait",
-                     "pathspec-file-nul"}
+                     "pathspec-file-nul", "untracked-files"}
 _COMMIT_BAD_LONG = {"pathspec-from-file"}
-_COMMIT_VALUE_SHORT = set("mFCct")
-_COMMIT_FLAG_SHORT = set("aioqvens")
+_COMMIT_VALUE_SHORT = set("mFCctu")
+_COMMIT_FLAG_SHORT = set("aioqvensS")
 
 
 def _parse_commit_args(argv: list) -> dict:
@@ -742,7 +1052,7 @@ def _parse_commit_args(argv: list) -> dict:
                 if not has_eq and i < len(argv):
                     i += 1
                 continue
-            if name in _COMMIT_VALUE_LONG:
+            if name in _COMMIT_VALUE_LONG and name not in _COMMIT_FLAG_LONG:
                 if not has_eq:
                     if i >= len(argv):
                         out["bad"] = True
@@ -773,6 +1083,10 @@ def _parse_commit_args(argv: list) -> dict:
                     j += 1
                     continue
                 if ch in _COMMIT_VALUE_SHORT:
+                    if ch == "u":
+                        # `-u` may be standalone or take a mode (`-uno`, `-unormal`, `-uall`).
+                        j = len(tok)
+                        continue
                     if j + 1 < len(tok):
                         j = len(tok)
                     elif i < len(argv):
@@ -824,8 +1138,10 @@ def _sim_add(repo: str, cwd: str, argv: list, env: dict, timeout=10) -> bool:
     return proc.returncode == 0
 
 
-def _changed_in_index(repo: str, env: dict, pathspecs=None) -> list:
-    head = _current_head(repo)
+def _changed_in_index(repo: str, env: dict, pathspecs=None, current_head=None) -> list:
+    head = _current_head(repo) if current_head is None else current_head
+    if head is None:
+        raise RuntimeError("cannot determine HEAD for commit-set")
     args = ["diff", "--cached", "--name-only", "-z", "HEAD"] if head else ["ls-files", "-z"]
     if pathspecs:
         args += ["--", *pathspecs]
@@ -836,9 +1152,29 @@ def _changed_in_index(repo: str, env: dict, pathspecs=None) -> list:
     return sorted(p for p in proc.stdout.split("\0") if p)
 
 
-def _commit_set_file(repo: str, calls: list, idx: int, args: dict):
+def _commit_set_file(repo: str, calls: list, idx: int, args: dict, current_head=None):
     tmp = tempfile.mkdtemp(prefix="sv-gate-commitset-")
     try:
+        opts = _parse_commit_args(calls[idx].get("argv") or [])
+        commit_cwd, _ = _resolve_dir(calls[idx], args)
+        commit_cwd = commit_cwd or repo
+        prior_adds = []
+        for prev in calls[:idx]:
+            if prev.get("sub") != "add":
+                continue
+            prev_cwd, _ = _resolve_dir(prev, args)
+            if prev_cwd and _toplevel(prev_cwd) != repo:
+                continue
+            prior_adds.append((prev_cwd or repo, prev.get("argv") or []))
+
+        if not prior_adds and not opts["all"] and not opts["pathspecs"] and not opts["bad"]:
+            # Fast path: commit takes the real index as-is — no index copy or simulation needed.
+            paths = _changed_in_index(repo, _subprocess_env(), current_head=current_head)
+            out = os.path.join(tmp, "commit-set.json")
+            with open(out, "w", encoding="utf-8", newline="\n") as fh:
+                json.dump(dict(paths=paths, all=False), fh, ensure_ascii=True)
+            return out, tmp
+
         real_index = _git_path(repo, "index")
         index_file = os.path.join(tmp, "index")
         if os.path.isfile(real_index):
@@ -846,17 +1182,12 @@ def _commit_set_file(repo: str, calls: list, idx: int, args: dict):
         obj_dir = os.path.join(tmp, "objects")
         os.makedirs(obj_dir, exist_ok=True)
         env = _sim_env(repo, index_file, obj_dir)
-        opts = _parse_commit_args(calls[idx].get("argv") or [])
         ok = True
-        for prev in calls[:idx]:
-            if prev.get("sub") != "add":
-                continue
-            argv = prev.get("argv") or []
+        for add_cwd, argv in prior_adds:
             if _interactive_add(argv):
                 ok = False
                 break
-            cwd, _ = _resolve_dir(prev, args)
-            if not _sim_add(repo, cwd or repo, ["add", *argv], env):
+            if not _sim_add(repo, add_cwd, ["add", *argv], env):
                 ok = False
                 break
         all_sentinel = bool(opts["bad"] or not ok)
@@ -866,15 +1197,15 @@ def _commit_set_file(repo: str, calls: list, idx: int, args: dict):
                 if not ok:
                     all_sentinel = True
             if opts["pathspecs"]:
-                if not _sim_add(repo, repo, ["add", "-A", "--", *opts["pathspecs"]], env):
+                if not _sim_add(repo, commit_cwd, ["add", "-A", "--", *opts["pathspecs"]], env):
                     all_sentinel = True
         if all_sentinel:
             _sim_add(repo, repo, ["add", "-u"], env)
-            paths = _changed_in_index(repo, env)
+            paths = _changed_in_index(repo, env, current_head=current_head)
         elif opts["pathspecs"] and not opts["include"]:
-            paths = _changed_in_index(repo, env, opts["pathspecs"])
+            paths = _changed_in_index(repo, env, opts["pathspecs"], current_head=current_head)
         else:
-            paths = _changed_in_index(repo, env)
+            paths = _changed_in_index(repo, env, current_head=current_head)
         out = os.path.join(tmp, "commit-set.json")
         with open(out, "w", encoding="utf-8", newline="\n") as fh:
             json.dump(dict(paths=paths, all=all_sentinel, index=index_file, objects=obj_dir), fh, ensure_ascii=True)
@@ -930,17 +1261,28 @@ def _fail_lines(report: dict) -> list:
         if not isinstance(check, dict):
             check = {}
         reason = check.get("reason")
+        if not reason and isinstance(check.get("reasons"), list) and check["reasons"]:
+            reason = "; ".join(str(r) for r in check["reasons"][:5])
         hits = check.get("hits") if isinstance(check.get("hits"), list) else []
         if not reason and hits:
-            reason = "%d hit(s): %s" % (len(hits), ", ".join(
-                "%s:%s" % (hit.get("path"), hit.get("line")) for hit in hits[:5] if isinstance(hit, dict)))
+            parts = []
+            for hit in hits[:5]:
+                if not isinstance(hit, dict):
+                    continue
+                ln = hit.get("line") if hit.get("line") is not None else hit.get("old_line")
+                rule = hit.get("rule")
+                loc = "%s:%s" % (hit.get("path"), ln if ln is not None else "?")
+                parts.append("%s [%s]" % (loc, rule) if rule else loc)
+            reason = "%d hit(s): %s" % (len(hits), ", ".join(parts))
             hint = next((hit.get("hint") for hit in hits
                          if isinstance(hit, dict) and hit.get("hint")), None)
             if hint:
                 reason += " — hint: %s" % hint
         violations = check.get("violations") if isinstance(check.get("violations"), list) else []
         if not reason and violations:
-            reason = "%d late path(s): %s" % (len(violations), ", ".join(
+            label = {"worktree": "PRE violation(s)", "relock": "relock violation(s)",
+                     "late_snapshot": "late path(s)"}.get(name, "violation(s)")
+            reason = "%d %s: %s" % (len(violations), label, ", ".join(
                 str(item.get("path")) for item in violations[:5] if isinstance(item, dict)))
         mismatch = check.get("mismatch") if isinstance(check.get("mismatch"), list) else []
         if not reason and mismatch:
@@ -974,6 +1316,9 @@ _GIT_WRITE_SUBS = {"apply", "checkout", "restore", "stash", "rm", "mv", "revert"
                    "merge", "rebase", "reset", "am", "clean"}
 _DEVNULL_REDIRECT_RE = re.compile(r"(?:\d*|&)>>?\s*/dev/null\b")
 _WRITE_REDIRECT_RE = re.compile(r"(?<![<>=&-])>>?(?![&-])")
+_PATCH_FILE_RE = re.compile(
+    r"^(?:\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+?)\s*$|\+\+\+\s+[bB]/(.+?)\s*$)", re.M)
+_STATE_TAMPER_RE = re.compile(r"(?:^|[\s'\"\\/])\.agents[\\/]scratch[\\/](?:sv-state\.json|sv-lock-history(?:\b|[\\/]))")
 
 
 def _is_write_segment(toks: list, unquoted: str) -> bool:
@@ -992,7 +1337,7 @@ def _is_write_segment(toks: list, unquoted: str) -> bool:
             if tok.startswith("-") and not tok.startswith("--") and "i" in tok[1:]:
                 return True
         return False
-    if base in ("git", "git.exe"):
+    if base.lower() in ("git", "git.exe"):
         found = _git_invocation(toks)
         return bool(found and found[0] in _GIT_WRITE_SUBS)
     return False
@@ -1008,120 +1353,59 @@ def _write_repos(command: str, args: dict) -> list:
     workdir = raw_workdir.strip() if isinstance(raw_workdir, str) and raw_workdir.strip() else ""
     base = os.path.abspath(os.path.expanduser(workdir)) if workdir else os.getcwd()
     repos, seen = [], set()
-    scope_stack = []
-    cd_dir, prev_cd, dir_stack, cd_unresolved = None, None, [], False
-    local_vars = {}
 
-    def walk(items):
-        nonlocal cd_dir, prev_cd, dir_stack, cd_unresolved, local_vars
-        for item in items:
-            kind = item[0]
-            if kind == "enter":
-                scope_stack.append((cd_dir, prev_cd, list(dir_stack), cd_unresolved, dict(local_vars)))
-                continue
-            if kind == "exit":
-                if scope_stack:
-                    cd_dir, prev_cd, dir_stack, cd_unresolved, local_vars = scope_stack.pop()
-                continue
-            raw, unquoted = item[1], item[2]
-            rtoks = _raw_tokens(raw)
-            if rtoks:
-                if rtoks[0] == "export":
-                    for assign in rtoks[1:]:
-                        m = _VAR_ASSIGN_RE.match(assign)
-                        if m:
-                            val, dyn = _expand_path(m.group(2), local_vars)
-                            if not dyn:
-                                local_vars[m.group(1)] = val
-                    continue
-                if all(_VAR_ASSIGN_RE.match(t) for t in rtoks):
-                    for assign in rtoks:
-                        m = _VAR_ASSIGN_RE.match(assign)
-                        val, dyn = _expand_path(m.group(2), local_vars)
-                        if not dyn:
-                            local_vars[m.group(1)] = val
-                        else:
-                            local_vars.pop(m.group(1), None)
-                    continue
-            toks = _tokens(raw)
-            if not toks:
-                continue
-            inner = _shell_c_command(toks)
-            if inner is not None:
-                walk([("enter",)] + _scan_shell(inner) + [("exit",)])
-                continue
-            if toks[0] in ("cd", "pushd"):
-                cd_args = _strip_cd_flags(toks[1:])
-                target = cd_args[0] if cd_args else "~"
-                if toks[0] == "pushd" and cd_dir is not None:
-                    dir_stack.append(cd_dir)
-                if target == "-":
-                    if prev_cd is None:
-                        cd_unresolved = True
-                        cd_dir = "-"
-                    else:
-                        cd_dir, prev_cd = prev_cd, cd_dir
-                        cd_unresolved = False
-                    continue
-                expanded, dyn = _expand_path(target, local_vars)
-                if dyn:
-                    cd_unresolved = True
-                    cd_dir = target
-                elif os.path.isabs(expanded):
-                    prev_cd = cd_dir
-                    cd_dir = os.path.normpath(expanded)
-                    cd_unresolved = False
-                elif cd_unresolved:
-                    cd_dir = os.path.join(cd_dir or "", expanded)
-                else:
-                    prev_cd = cd_dir
-                    cur = cd_dir if cd_dir is not None else base
-                    cd_dir = os.path.normpath(os.path.join(cur, expanded))
-                    cd_unresolved = False
-                continue
-            if toks[0] == "popd":
-                if dir_stack:
-                    prev_cd = cd_dir
-                    cd_dir = dir_stack.pop()
-                    cd_unresolved = False
-                else:
-                    cd_unresolved = True
-                continue
-            if not _is_write_segment(toks, unquoted):
-                continue
-            found = _git_invocation(toks)
-            repo_dir = None
-            if found and found[0] in _GIT_WRITE_SUBS and found[1]:
-                cur = None if cd_unresolved else (cd_dir if cd_dir is not None else base)
-                ok_dir = True
-                for part in found[1]:
-                    exp, dyn = _expand_path(part, local_vars)
-                    if not part or dyn:
-                        ok_dir = False
-                        break
-                    if os.path.isabs(exp):
-                        cur = os.path.normpath(exp)
-                    elif cur is None:
-                        ok_dir = False
-                        break
-                    else:
-                        cur = os.path.normpath(os.path.join(cur, exp))
+    for seg in _walk_shell(command, base_dir=workdir or None):
+        toks = seg["toks"]
+        if _is_harness_snapshot_cmd(toks, seg["local_vars"]):
+            continue
+        if not _is_write_segment(toks, seg["unquoted"]):
+            continue
+        found = _git_invocation(toks, seg["inline_env"])
+        repo_dir = None
+        if found and found[0] in _GIT_WRITE_SUBS:
+            sub, dash_c_list, _, git_dir_raw, work_tree_raw = found
+            cur = None if seg["cd_unresolved"] else (seg["cd_dir"] if seg["cd_dir"] is not None else seg["base"])
+            ok_dir = True
+            if dash_c_list:
+                cur, dyn = _resolve_parts(dash_c_list, cur, seg["local_vars"])
+                ok_dir = not dyn
+            if ok_dir and work_tree_raw is not None:
+                cur, dyn = _resolve_parts([work_tree_raw], cur, seg["local_vars"])
+                ok_dir = not dyn
+            elif ok_dir and git_dir_raw is not None:
+                gd, dyn = _resolve_parts([git_dir_raw], cur, seg["local_vars"])
+                ok_dir = not dyn
                 if ok_dir:
-                    repo_dir = cur
-            elif cd_unresolved:
-                repo_dir = None
-            elif cd_dir is not None:
-                repo_dir = _abs(cd_dir, base)
-            elif workdir:
-                repo_dir = os.path.abspath(os.path.expanduser(workdir))
-            if repo_dir:
-                top = _toplevel(repo_dir)
-                if top and top not in seen:
-                    seen.add(top)
-                    repos.append(top)
-
-    walk(_scan_shell(command))
+                    cur = _git_dir_to_repo(gd) or gd
+            if ok_dir:
+                repo_dir = cur
+        elif seg["cd_unresolved"]:
+            repo_dir = None
+        elif seg["cd_dir"] is not None:
+            repo_dir = _abs(seg["cd_dir"], base)
+        elif workdir:
+            repo_dir = os.path.abspath(os.path.expanduser(workdir))
+        if repo_dir:
+            top = _toplevel(repo_dir)
+            if top and top not in seen:
+                seen.add(top)
+                repos.append(top)
     return repos
+
+
+def _patch_paths(args: dict) -> list:
+    paths = []
+    single = args.get("path")
+    if isinstance(single, str) and single.strip():
+        paths.append(single.strip())
+    for key in ("patch", "diff"):
+        blob = args.get(key)
+        if isinstance(blob, str) and blob:
+            for m in _PATCH_FILE_RE.finditer(blob):
+                p = (m.group(1) or m.group(2) or "").strip()
+                if p and p != "/dev/null" and p not in paths:
+                    paths.append(p)
+    return paths
 
 
 def _repo_for_path(path: str, args: dict):
@@ -1141,26 +1425,43 @@ def _repo_for_path(path: str, args: dict):
     return _toplevel(cur) if os.path.isdir(cur) else None
 
 
-def _auto_snapshot(repo: str, session_id: str, tool_name: str, deadline=None) -> None:
-    """Take a fresh snapshot before the first write; never blocks and never raises."""
+def _auto_snapshot(repo: str, session_id: str, tool_name: str, deadline=None, trigger: str = "") -> None:
+    """Take a fresh snapshot before the first write; never blocks, never raises, never archives on timeout."""
     started = time.monotonic()
     if deadline is None:
         deadline = started + AUTO_SNAPSHOT_BUDGET
     try:
         status, state = _read_state(repo)
         remaining = deadline - time.monotonic()
-        current = _current_head(repo, timeout=max(0.05, min(15, remaining))) if remaining > 0 else ""
+        if status == "invalid":
+            _append_jsonl(_log_path(), {
+                "ts": _now_iso(), "session_id": session_id, "repo": repo, "result": "auto-snapshot",
+                "via": tool_name, "trigger": trigger, "exit": "invalid",
+                "error": "state file invalid; left in place",
+                "ms": int((time.monotonic() - started) * 1000),
+            })
+            return
+        if remaining <= 0:
+            _append_jsonl(_log_path(), {
+                "ts": _now_iso(), "session_id": session_id, "repo": repo, "result": "auto-snapshot",
+                "via": tool_name, "trigger": trigger, "exit": "timeout",
+                "error": "auto-snapshot budget exhausted before HEAD probe (%ss)" % AUTO_SNAPSHOT_BUDGET,
+                "ms": int((time.monotonic() - started) * 1000),
+            })
+            return
+        current = _current_head(repo, timeout=max(0.05, min(15, remaining)))
+        if current is None:
+            _append_jsonl(_log_path(), {
+                "ts": _now_iso(), "session_id": session_id, "repo": repo, "result": "auto-snapshot",
+                "via": tool_name, "trigger": trigger, "exit": "timeout",
+                "error": "cannot determine HEAD; live state left intact",
+                "ms": int((time.monotonic() - started) * 1000),
+            })
+            return
         if status == "ok":
             head = state["head"].strip()
             if (current and head == current) or (not current and head == UNBORN):
                 return
-        if status == "invalid":
-            _append_jsonl(_log_path(), {
-                "ts": _now_iso(), "session_id": session_id, "repo": repo, "result": "auto-snapshot",
-                "via": tool_name, "exit": "invalid", "error": "state file invalid; left in place",
-                "ms": int((time.monotonic() - started) * 1000),
-            })
-            return
         archived = None
         if status == "ok" and os.path.isfile(_state_path(repo)):
             archived = _archive_state(repo)
@@ -1183,7 +1484,7 @@ def _auto_snapshot(repo: str, session_id: str, tool_name: str, deadline=None) ->
             except Exception as exc:
                 note = "%s: %s" % (type(exc).__name__, exc)
         record = {"ts": _now_iso(), "session_id": session_id, "repo": repo,
-                  "result": "auto-snapshot", "via": tool_name, "exit": code,
+                  "result": "auto-snapshot", "via": tool_name, "trigger": trigger, "exit": code,
                   "archived": archived, "head": current,
                   "ms": int((time.monotonic() - started) * 1000)}
         if note:
@@ -1193,7 +1494,8 @@ def _auto_snapshot(repo: str, session_id: str, tool_name: str, deadline=None) ->
         logger.warning("sv-gate: auto-snapshot failed (%s: %s)", type(exc).__name__, exc)
         _append_jsonl(_log_path(), {
             "ts": _now_iso(), "session_id": session_id, "repo": repo, "result": "auto-snapshot",
-            "via": tool_name, "exit": "error", "error": "%s: %s" % (type(exc).__name__, exc),
+            "via": tool_name, "trigger": trigger, "exit": "error",
+            "error": "%s: %s" % (type(exc).__name__, exc),
             "ms": int((time.monotonic() - started) * 1000),
         })
 
@@ -1240,6 +1542,12 @@ def _gate_terminal(command: str, args: dict, session_id: str, via=None):
                 "reason": reason, "result": "skip", "via": source,
             })
             return None
+        if call.get("saw_mutation"):
+            _append_jsonl(_log_path(), {
+                "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
+                "result": "blocked", "reason": "chained mutation before commit", "via": source,
+            })
+            return {"action": "block", "message": prep_prefix + CHAINED_MUTATION_MSG}
         if repo in _exempt_repos():
             _append_jsonl(_log_path(), {
                 "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
@@ -1264,6 +1572,13 @@ def _gate_terminal(command: str, args: dict, session_id: str, via=None):
 
         old_head = state["head"].strip()
         current_head = _current_head(repo)
+        if current_head is None:
+            _append_jsonl(_log_path(), {
+                "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
+                "result": "blocked", "reason": "cannot determine HEAD", "via": source,
+            })
+            return {"action": "block", "message": prep_prefix + (
+                "sv-gate: BLOCKED — cannot determine HEAD for %s (fail closed; live state left intact)." % repo)}
         if current_head and current_head != old_head:
             archived = _archive_state(repo)
             _append_jsonl(_log_path(), {
@@ -1275,26 +1590,37 @@ def _gate_terminal(command: str, args: dict, session_id: str, via=None):
 
         tmp = None
         try:
-            commit_set, tmp = _commit_set_file(repo, calls, idx, args)
+            commit_set, tmp = _commit_set_file(repo, calls, idx, args, current_head=current_head)
             code, stdout, stderr, elapsed = _run_check(repo, _harness_path(), commit_set)
         finally:
             if tmp:
                 shutil.rmtree(tmp, ignore_errors=True)
+        report = _json_report(stdout) if code != "timeout" else None
+        rebased_paths = []
+        if isinstance(report, dict):
+            pre_hist = ((report.get("checks") or {}).get("worktree") or {}).get("pre_history") or []
+            rebased_paths = sorted({p for h in pre_hist if isinstance(h, dict)
+                                    for p in (h.get("changed_paths") or [])})
         if code == 0:
-            _append_jsonl(_log_path(), {
+            rec = {
                 "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
                 "result": "pass", "via": source, "ms": int(elapsed * 1000),
-            })
+            }
+            if rebased_paths:
+                rec["rebased_paths"] = rebased_paths
+            _append_jsonl(_log_path(), rec)
             continue
 
-        report = _json_report(stdout) if code != "timeout" else None
         lines = _fail_lines(report) if report else _raw_lines(stdout, stderr)
         message = prep_prefix + _block_message(repo, code, elapsed, lines)
-        _append_jsonl(_log_path(), {
+        rec = {
             "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
             "result": "blocked", "via": source, "exit": code, "ms": int(elapsed * 1000),
             "failed": lines[:20],
-        })
+        }
+        if rebased_paths:
+            rec["rebased_paths"] = rebased_paths
+        _append_jsonl(_log_path(), rec)
         return {"action": "block", "message": message}
     return None
 
@@ -1314,6 +1640,23 @@ def _docstring_ids(tree) -> set:
 _MOD_SPEC_RE = re.compile(r"%(?:\([^)]+\))?[-#0 +]*(?:\d+|\*)?(?:\.(?:\d+|\*))?[diouxXeEfFgGcrsa]")
 _FMT_SPEC_RE = re.compile(r"\{[^{}]*\}")
 _CMD_HEAD_NAMES = {"git", "git.exe"} | _SHELL_NAMES
+_NON_EXEC_FUNCS = {"print", "len", "repr", "str", "bytes", "ValueError", "RuntimeError", "KeyError", "TypeError"}
+_NON_EXEC_MODS = {"re", "json", "logging", "logger", "log", "warnings"}
+_NON_EXEC_STR_METHODS = {"startswith", "endswith", "find", "rfind", "index", "rindex", "count",
+                         "replace", "split", "rsplit", "strip", "lstrip", "rstrip", "lower", "upper",
+                         "match", "search", "findall", "sub"}
+
+
+def _is_non_exec_call(node: ast.Call) -> bool:
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id in _NON_EXEC_FUNCS
+    if isinstance(func, ast.Attribute):
+        if isinstance(func.value, ast.Name) and func.value.id in _NON_EXEC_MODS:
+            return True
+        if func.attr in _NON_EXEC_STR_METHODS:
+            return True
+    return False
 
 
 def _single_const_vars(tree) -> dict:
@@ -1398,30 +1741,82 @@ def _eval_str_expr(node, const_vars: dict, skip: set):
     return None
 
 
+def _eval_cmd_list(node, const_vars: dict, skip: set):
+    if isinstance(node, (ast.List, ast.Tuple)):
+        parts = []
+        for elt in node.elts:
+            ev = _eval_str_expr(elt, const_vars, skip)
+            parts.append(ev if ev is not None else DYNAMIC_ARG)
+        return parts
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _eval_cmd_list(node.left, const_vars, skip)
+        right = _eval_cmd_list(node.right, const_vars, skip)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _extract_call_cwd(call_node: ast.Call, const_vars: dict, skip: set):
+    for kw in call_node.keywords:
+        if kw.arg == "cwd":
+            val = _eval_str_expr(kw.value, const_vars, skip)
+            if val is not None and DYNAMIC_ARG not in val:
+                return val
+    return None
+
+
 def _literal_commands(code: str) -> list:
+    """Return ``[(cmd_str, cwd_or_none), ...]`` for command-like expressions inside executable AST contexts."""
     tree = ast.parse(code)
     skip = _docstring_ids(tree)
     const_vars = _single_const_vars(tree)
     out = []
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Constant, ast.JoinedStr, ast.BinOp, ast.Call)):
-            text = _eval_str_expr(node, const_vars, skip)
-            if text is not None:
-                out.append(text)
-        elif isinstance(node, (ast.List, ast.Tuple)) and node.elts:
-            parts, has_static = [], False
-            for elt in node.elts:
-                ev = _eval_str_expr(elt, const_vars, skip)
-                if ev is not None:
-                    parts.append(ev)
-                    if ev != DYNAMIC_ARG:
-                        has_static = True
-                else:
-                    parts.append(DYNAMIC_ARG)
-            if has_static and any(
-                p != DYNAMIC_ARG and os.path.basename(p) in _CMD_HEAD_NAMES for p in parts
-            ):
-                out.append(" ".join(shlex.quote(p) for p in parts))
+
+    def visit(node, in_exec_call=False, call_cwd=None):
+        if id(node) in skip:
+            return
+        if isinstance(node, (ast.Compare, ast.Subscript, ast.Assert, ast.Raise)):
+            return
+        if isinstance(node, ast.Call):
+            if _is_non_exec_call(node):
+                return
+            cwd = _extract_call_cwd(node, const_vars, skip)
+            for arg in node.args:
+                visit(arg, in_exec_call=True, call_cwd=cwd)
+            for kw in node.keywords:
+                if kw.arg != "cwd":
+                    visit(kw.value, in_exec_call=True, call_cwd=cwd)
+            return
+        if isinstance(node, (ast.List, ast.Tuple)):
+            parts = _eval_cmd_list(node, const_vars, skip)
+            if parts and any(p != DYNAMIC_ARG and os.path.basename(p).lower() in _CMD_HEAD_NAMES for p in parts):
+                out.append((" ".join(shlex.quote(p) for p in parts), call_cwd))
+                return
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            parts = _eval_cmd_list(node, const_vars, skip)
+            if parts and any(p != DYNAMIC_ARG and os.path.basename(p).lower() in _CMD_HEAD_NAMES for p in parts):
+                out.append((" ".join(shlex.quote(p) for p in parts), call_cwd))
+                return
+        if isinstance(node, (ast.Constant, ast.JoinedStr, ast.BinOp)):
+            if in_exec_call:
+                text = _eval_str_expr(node, const_vars, skip)
+                if text is not None:
+                    out.append((text, call_cwd))
+                    return
+        if isinstance(node, ast.Dict):
+            return
+        if isinstance(node, ast.Assign):
+            # Inspect direct string/list RHS so `cmd = "git commit -m x"; terminal(cmd)` is caught,
+            # while data dicts like `row = {"command": "git commit -m x"}` are ignored.
+            visit(node.value, in_exec_call=not isinstance(node.value, ast.Dict), call_cwd=call_cwd)
+            return
+        if isinstance(node, ast.AnnAssign) and node.value is not None:
+            visit(node.value, in_exec_call=not isinstance(node.value, ast.Dict), call_cwd=call_cwd)
+            return
+        for child in ast.iter_child_nodes(node):
+            visit(child, in_exec_call=in_exec_call, call_cwd=call_cwd)
+
+    visit(tree, in_exec_call=False, call_cwd=None)
     return out
 
 
@@ -1458,9 +1853,9 @@ def _gate_execute_code(code: str, session_id: str, args=None):
     except (SyntaxError, ValueError):
         return _gate_execute_code_regex(code, session_id)
     commands = []
-    for literal in literals:
-        if any(call["sub"] in GATED_SUBS for call in _git_calls(literal)):
-            commands.append(literal)
+    for literal, cwd in literals:
+        if any(call["sub"] in GATED_SUBS for call in _git_calls(literal, base_dir=cwd)):
+            commands.append((literal, cwd))
     if not commands:
         return None
     reason = _skip_reason(code)
@@ -1476,10 +1871,42 @@ def _gate_execute_code(code: str, session_id: str, args=None):
             "reason": reason, "result": "skip", "via": "execute_code",
         })
         return None
-    for command in commands:
-        result = _gate_terminal(command, args, session_id, via="execute_code")
+    for command, cwd in commands:
+        call_args = dict(args, workdir=cwd) if cwd else args
+        result = _gate_terminal(command, call_args, session_id, via="execute_code")
         if result is not None:
             return result
+    return None
+
+
+def _check_state_tamper(command: str, args: dict, session_id: str):
+    """Block direct rm/mv/overwrite of sv-state.json or sv-lock-history while a live snapshot exists."""
+    if not _STATE_TAMPER_RE.search(command):
+        return None
+    raw_workdir = args.get("workdir")
+    workdir = raw_workdir.strip() if isinstance(raw_workdir, str) and raw_workdir.strip() else None
+    for seg in _walk_shell(command, base_dir=workdir):
+        if _is_harness_snapshot_cmd(seg["toks"], seg["local_vars"]):
+            continue
+        if not _is_write_segment(seg["toks"], seg["unquoted"]):
+            continue
+        if not _STATE_TAMPER_RE.search(seg["raw"]):
+            continue
+        base_dir = seg["cd_dir"] if (not seg["cd_unresolved"] and seg["cd_dir"] is not None) else (workdir or os.getcwd())
+        repo = _toplevel(base_dir)
+        if not repo:
+            continue
+        status, state = _read_state(repo)
+        if status != "ok":
+            continue
+        old_head = state["head"].strip()
+        cur_head = _current_head(repo)
+        if cur_head is None or (cur_head and cur_head == old_head) or (not cur_head and old_head == UNBORN):
+            _append_jsonl(_log_path(), {
+                "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
+                "result": "blocked", "reason": "direct state tamper", "via": "terminal",
+            })
+            return {"action": "block", "message": STATE_TAMPER_MSG % os.path.join(repo, STATE_REL)}
     return None
 
 
@@ -1490,28 +1917,36 @@ def _gate(tool_name: str, args, session_id: str):
         code = args.get("code")
         return _gate_execute_code(code, session_id, args) if isinstance(code, str) else None
     if tool_name in _WRITE_TOOLS:
-        path = args.get("path")
-        if isinstance(path, str) and path.strip():
+        paths = _patch_paths(args) if tool_name == "patch" else (
+            [args["path"].strip()] if isinstance(args.get("path"), str) and args["path"].strip() else [])
+        if paths:
             started = time.monotonic()
-            repo = _repo_for_path(path, args)
-            if repo:
-                _auto_snapshot(repo, session_id, tool_name, deadline=started + AUTO_SNAPSHOT_BUDGET)
+            deadline = started + AUTO_SNAPSHOT_BUDGET
+            seen = set()
+            for p in paths:
+                repo = _repo_for_path(p, args)
+                if repo and repo not in seen:
+                    seen.add(repo)
+                    _auto_snapshot(repo, session_id, tool_name, deadline=deadline, trigger=p)
         return None
     if tool_name != "terminal":
         return None
     command = args.get("command")
     if not isinstance(command, str):
         return None
+    tamper = _check_state_tamper(command, args, session_id)
+    if tamper is not None:
+        return tamper
     raw_workdir = args.get("workdir")
     workdir = raw_workdir.strip() if isinstance(raw_workdir, str) and raw_workdir.strip() else None
-    calls = _git_calls(command, base_dir=workdir) if "git" in command else []
+    calls = _git_calls(command, base_dir=workdir) if "git" in command.lower() else []
     if any(call["sub"] in GATED_SUBS for call in calls):
         return _gate_terminal(command, args, session_id)
     if _is_write_command(command):
         started = time.monotonic()
         deadline = started + AUTO_SNAPSHOT_BUDGET
         for repo in _write_repos(command, args):
-            _auto_snapshot(repo, session_id, tool_name, deadline=deadline)
+            _auto_snapshot(repo, session_id, tool_name, deadline=deadline, trigger=command)
     return None
 
 

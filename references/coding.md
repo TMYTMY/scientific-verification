@@ -80,3 +80,5 @@ Scan: `python <skill>/harness/run.py check` ([harness/README.md](../harness/READ
 - **New feature**: minimal stubs so imports/types resolve; semantic Red (own assertion/expected-exception, e.g. `DID NOT RAISE`, not `ModuleNotFoundError`); 0B on `>= 1` line per new fn/req even on T2 (verifiers run pos+neg controls up front).
 - **Refactor / perf**: **in-place** → equivalence/oracle **PASS** on old code; speed-up is Red (old impl via `git show BASE:<file>` into `.agents/scratch/`, never in test) + 0B per refactored fn; **structural** → pre-edit golden fixture or `importlib` old→new inside locked test.
 - **Other**: removal → Red asserts gone; dep upgrade → in-place refactor; bugfix+refactor → one row each; flaky → fixed seed or N-run failure rate.
+- **Retroactive / post-delivery gate**: when code was already committed before `snapshot`, prove falsifiability via Gate 0B **and** run `run.py check --paths <deliverable files>` so existing app code is scanned (not only newly added tests).
+- **Live-service Gate 0B**: mutate an isolated copy (`.agents/scratch/` or `/tmp`) only if tests genuinely execute against that copy and flip Green → Red → Green.

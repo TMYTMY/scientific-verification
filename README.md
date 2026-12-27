@@ -76,8 +76,8 @@ python harness/run.py check                    # LOCK, user files intact, anti-c
 python harness/run.py selftest                 # does the harness still catch its locked defect corpus?
 ```
 
-On the locked corpus (136 frozen cases: 96 planted defects, 40 clean controls) the harness catches 96/96 planted
-defects with 0/40 false alarms. Details, limits and the speed numbers: [harness/BACKTEST.md](./harness/BACKTEST.md).
+On the locked corpus (137 frozen cases: 96 planted defects, 41 clean controls) the harness catches 96/96 planted
+defects with 0/41 false alarms. Details, limits and the speed numbers: [harness/BACKTEST.md](./harness/BACKTEST.md).
 Judgement (Gate 1 independence, invariant choice, the Gate 0B
 mutation itself, the dependency walk, HITL) stays in `SKILL.md`, and the harness says so in every report.
 

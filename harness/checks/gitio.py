@@ -64,8 +64,19 @@ def read_bytes(repo, rel):
 
 
 def file_sha(repo, rel):
-    data = read_bytes(repo, rel)
-    return None if data is None else blob_sha(data)
+    path = os.path.join(repo, *rel.split("/"))
+    try:
+        size = os.path.getsize(path)
+        h = hashlib.sha1(b"blob %d\0" % size)
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+        return None
 
 
 _COOKIE = re.compile(rb"coding[:=]\s*([-\w.]+)")

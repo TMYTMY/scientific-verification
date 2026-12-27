@@ -329,4 +329,8 @@ CASES = [
          new=H + "assert 1 == len(items)\n", expect="clean"),
     dict(id="P19", origin="v3.8 audit", kind="added", path="tests/test_arg_order.py", old=H,
          new=H + "    def test_calc(self):\n        self.assertEqual(got, want)\n", expect="clean"),
+    # added 2026-12-27 from production sv-gate.jsonl L53: removing an Airflow task named assert_pass is not dropping an assertion
+    dict(id="P20", origin="v3.8 audit", kind="removed", path="dag_filter_lint.py",
+         old="def assert_pass(ctx):\n    return 0\n\n\ntask = PythonOperator(python_callable=assert_pass)\nlint >> assert_pass\n",
+         new="task = None\n", expect="clean"),
 ]

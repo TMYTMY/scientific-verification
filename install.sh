@@ -109,6 +109,20 @@ def pairs():
     return out
 
 
+def warn_if_plugin_disabled():
+    cfg = os.path.join(home, "config.yaml")
+    if not os.path.isfile(cfg):
+        return
+    try:
+        with open(cfg, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return
+    if "sv-gate" not in text:
+        print("install.sh: WARNING: %s exists but does not mention 'sv-gate'; "
+              "add 'sv-gate' to plugins.enabled and reload the gateway" % cfg)
+
+
 def check():
     bad = []
     for name, src, dst, skip in pairs():
@@ -118,6 +132,7 @@ def check():
         print("install.sh --check: DRIFT (%d)" % len(bad))
         print("\n".join(bad))
         return 1
+    warn_if_plugin_disabled()
     print("install.sh --check: OK (skill + plugin match the repo)")
     return 0
 
@@ -153,6 +168,7 @@ def install():
         if r.returncode != 0:
             print("install.sh: verification failed (exit %d)" % r.returncode)
             return 1
+    warn_if_plugin_disabled()
     print("install.sh: OK (weight + selftest + plugin tests passed)")
     return 0
 

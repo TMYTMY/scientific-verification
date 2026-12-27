@@ -13,12 +13,12 @@ python -B harness/run.py selftest --meta
 
 - **The corpus has one author, who also wrote the checks.** That is the first-layer Goodhart risk `SKILL.md` warns
   about. Mitigations, not cures: the corpus was locked by hash before any check existed, cases are never edited
-  (two later additions, A44 and the v3.8 audit batch, both logged in `mutants/LOCK`), and results are split below by
+  (three later additions, A44, the v3.8 audit batch, and P20, all logged in `mutants/LOCK`), and results are split below by
   where a case came from.
 - **On the 44 CHANGELOG-derived cases, v3.5.1 and the harness tie at 100% with zero false alarms.** Every
   defect a past release fixed stays fixed in both. The whole measured gain is on the 29 cases written while building
   the harness, which are weaker evidence because the same person wrote the case and the rule that catches it.
-- **v3.8.0 added 42 cases from an external adversarial audit** (23 planted defects, 19 clean controls). The probes
+- **v3.8.0 added 43 cases from an external adversarial audit** (23 planted defects, 20 clean controls) including production control `P20` (`assert_pass`). The probes
   were designed by a reviewer who did not write the rules; the case text and the rule changes were then written in
   the same pass, so the "same author" caveat above still applies to how each probe was phrased. Run against the
   v3.7.2 harness the extended corpus scores 73 / 96 caught and 8 / 40 false alarms: every audit defect was missed.
@@ -36,7 +36,7 @@ python -B harness/run.py selftest --meta
 | v3.4.2 | all | 27 / 96 (28%) | 15 / 40 | 0 |
 | v3.4.3 | all | 28 / 96 (29%) | 15 / 40 | 0 |
 | v3.5.1 | all | 48 / 96 (50%) | 15 / 40 | 0 |
-| harness | all | 96 / 96 (100%) | 0 / 40 | 0 |
+| harness | all | 96 / 96 (100%) | 0 / 41 | 0 |
 | v3.4.0 | CHANGELOG-derived | 18 / 44 (41%) | 9 / 12 | 0 |
 | v3.4.1 | CHANGELOG-derived | 23 / 44 (52%) | 4 / 12 | 0 |
 | v3.4.2 | CHANGELOG-derived | 19 / 44 (43%) | 3 / 12 | 0 |
@@ -54,7 +54,7 @@ python -B harness/run.py selftest --meta
 | v3.4.2 | v3.8 external audit | 3 / 23 (13%) | 7 / 19 | 0 |
 | v3.4.3 | v3.8 external audit | 3 / 23 (13%) | 7 / 19 | 0 |
 | v3.5.1 | v3.8 external audit | 1 / 23 (4%) | 7 / 19 | 0 |
-| harness | v3.8 external audit | 23 / 23 (100%) | 0 / 19 | 0 |
+| harness | v3.8 external audit | 23 / 23 (100%) | 0 / 20 | 0 |
 
 What the v3.6 cases found in v3.5.1, by kind:
 
@@ -71,10 +71,11 @@ What the v3.6 cases found in v3.5.1, by kind:
 
 ## Harness mutation score
 
-`selftest --meta`: **60 / 60** harness mutants killed (39 before v3.9.1 added nine self-description mutants; six
+`selftest --meta`: **65 / 65** harness mutants killed (39 before v3.9.1 added nine self-description mutants; six
 more in v3.11.1 cover `--commit-set`, relock storage/comparison, unborn HEAD and scan-removed forms; six more in
 v3.12.0 cover stale auto-archival, index verification, `late_snapshot` post-snapshot edits, dropped relock files and
-`--tier3` downgrade guard). Each re-introduces a historical or plausible defect into a
+`--tier3` downgrade guard; five more in v3.13.0 cover repeated `snapshot --force` `lock_history`, autocrlf template
+checks, `def assert_pass`, `git add -f` index scope and `skipped_undecodable`). Each re-introduces a historical or plausible defect into a
 copy of the harness (the `as any as` lookahead, UTF-16 as binary, CRLF-normalised LOCK, manifest checked without the
 index, BASE from HEAD on a dirty tree, Python `//` as a comment, untracked files dropped, and so on). One mutant,
 dropping `core.quotepath=false`, survived the first run and turned out to be equivalent: every path-carrying git call
@@ -96,7 +97,9 @@ weakening the branch. `M49`–`M54` add v3.11.1 regression mutants: `--commit-se
 relock contents not stored, `UNBORN` recorded as null, and scan-removed skip/case forms dropped. `M55`–`M60` add
 v3.12.0 regression mutants: stale auto-archive off, `verify_lock` index check skipped, `scanners.scan` index delta
 skipped, `verify_late` post-snapshot edit allowed, `verify_relock` dropped file ignored, and `--tier3` after
-`lock_history` allowed.
+`lock_history` allowed. `M61`–`M65` add v3.13.0 regression mutants: double `--force` clearing `lock_history`,
+`_template_index_drift` missing autocrlf check, `_assert_entries` matching `def`/`import`, `scan` dropping staged
+gitignored files, and `cmd_check` dropping `skipped_undecodable`.
 
 ## Speed
 

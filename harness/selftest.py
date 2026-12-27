@@ -641,11 +641,23 @@ def sc_version_consistency():
                     newest = line[4:].strip()
                     break
     import run as run_mod
-    return [("run.py reports SKILL.md version (%s)" % (fm or "missing"),
-             bool(fm) and run_mod.VERSION == fm),
-            ("SKILL.md H1 carries version %s" % (fm or "missing"), bool(fm) and fm in h1),
-            ("newest CHANGELOG section matches (%s)" % (newest or "none"),
-             (not newest) or newest == fm)]
+    checks = [("run.py reports SKILL.md version (%s)" % (fm or "missing"),
+               bool(fm) and run_mod.VERSION == fm),
+              ("SKILL.md H1 carries version %s" % (fm or "missing"), bool(fm) and fm in h1),
+              ("newest CHANGELOG section matches (%s)" % (newest or "none"),
+               (not newest) or newest == fm)]
+    plug_yaml = os.path.join(root, "hermes-plugin", "sv-gate", "plugin.yaml")
+    if os.path.exists(plug_yaml):
+        pv = ""
+        with open(plug_yaml, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("version:"):
+                    pv = line.split(":", 1)[1].strip().strip('"').strip("'")
+                    break
+        checks.append(("plugin.yaml version matches (%s)" % (pv or "missing"), bool(fm) and pv == fm))
+    else:
+        checks.append(("plugin.yaml version skipped (not present)", True))
+    return checks
 
 
 # ------------------------------------------------------------------------------------------------ self-description
@@ -993,12 +1005,102 @@ def sc_weight_budget():
     return [("SKILL.md and references stay within token weight budgets", ok)]
 
 
+def sc_v313_regressions():
+    """v3.13.0 regressions: assert_pass def/ref, double --force lock_history, autocrlf template, undecodable, head_moved, git add -f."""
+    out = []
+    # 1. def assert_pass in a test file must not count as an assertion; real assert removal still hits
+    hits_def = scanners.scan_removed("tests/test_x.py", "def assert_pass(ctx):\n    return 0\n", "pass\n")
+    out.append(("def assert_pass inside test file is not counted as a removed assertion", hits_def == []))
+    hits_call = scanners.scan_removed("tests/test_x.py", "def test_x():\n    assert_helper(1)\n", "def test_x():\n    pass\n")
+    out.append(("assert_helper( call inside test file still counts as removed assertion",
+                any(h["rule"] == "removed-assertion" for h in hits_call)))
+    # 2. Double snapshot --force preserves lock_history
+    repo = _fresh()
+    run = [sys.executable, "-B", os.path.join(HERE, "run.py"), "--repo", repo]
+    try:
+        _commit(repo, {"tests/test_a.py": b"def test_a():\n    assert f() == 1\n    assert f() == 2\n"})
+        subprocess.run(run + ["snapshot"], capture_output=True)
+        subprocess.run(run + ["lock", "tests/test_a.py"], capture_output=True)
+        mz.write(repo, "tests/test_a.py", b"def test_a():\n    assert f() == 1\n")
+        subprocess.run(run + ["snapshot", "--force"], capture_output=True)
+        subprocess.run(run + ["snapshot", "--force"], capture_output=True)
+        r_t3 = subprocess.run(run + ["lock", "--tier3"], capture_output=True)
+        subprocess.run(run + ["lock", "tests/test_a.py"], capture_output=True)
+        r_chk = subprocess.run(run + ["check", "--json"], capture_output=True)
+        rep = json.loads(r_chk.stdout.decode("utf-8")) if r_chk.returncode in (0, 1) else {}
+        out.append(("double snapshot --force preserves lock_history and blocks --tier3 & relock",
+                    r_t3.returncode == 2 and r_chk.returncode == 1 and "relock" in rep.get("failed", [])))
+    finally:
+        mz.remove(repo)
+    # 3. manifest._template_index_drift under core.autocrlf=true passes on clean CRLF template
+    repo = _fresh(autocrlf="true")
+    try:
+        mz.write(repo, M, OK_MANIFEST.replace(b"\n", b"\r\n"))
+        mz.git(repo, "add", M)
+        mz.git(repo, "commit", "-q", "-m", "tpl")
+        st = _snap(repo)
+        mf_ok = manifest.check(repo, True, st, [], {})
+        out.append(("manifest template check passes on unmodified CRLF file under autocrlf=true",
+                    mf_ok["status"] == "pass"))
+    finally:
+        mz.remove(repo)
+    # 4. skipped_undecodable appears in check --json & human output, and head_moved is reported after commit
+    repo = _fresh()
+    run = [sys.executable, "-B", os.path.join(HERE, "run.py"), "--repo", repo]
+    try:
+        _commit(repo, {"a.py": b"x = 1\n", ".gitignore": b"ignored.py\n"})
+        subprocess.run(run + ["snapshot"], capture_output=True)
+        mz.write(repo, "bad_enc.py", b"x = '\xff\xfe\xfa'\n")
+        # valid non-UTF-8 without BOM or cookie (starts with ascii)
+        mz.write(repo, "bad_enc.py", b"# comment\nx = '\x80\x81\x82'\n")
+        chk_j = subprocess.run(run + ["check", "--json"], capture_output=True)
+        rep = json.loads(chk_j.stdout.decode("utf-8")) if chk_j.returncode in (0, 1) else {}
+        chk_h = subprocess.run(run + ["check"], capture_output=True)
+        out.append(("check reports skipped_undecodable in JSON and human output",
+                    "bad_enc.py" in (rep.get("checks", {}).get("scan_added", {}).get("skipped_undecodable") or [])
+                    and b"undecodable" in chk_h.stdout))
+        _commit(repo, {"a.py": b"x = 2\n"}, msg="advance")
+        chk_m = subprocess.run(run + ["check", "--json"], capture_output=True)
+        rep_m = json.loads(chk_m.stdout.decode("utf-8")) if chk_m.returncode in (0, 1) else {}
+        out.append(("worktree reports head_moved when HEAD advances after snapshot",
+                    bool(rep_m.get("checks", {}).get("worktree", {}).get("head_moved"))))
+    finally:
+        mz.remove(repo)
+    # 5. git add -f <gitignored-file> in commit_set is scanned by scan_added
+    repo = _fresh()
+    try:
+        _commit(repo, {".gitignore": b"secret.py\n", "a.py": b"x = 1\n"})
+        st = _snap(repo)
+        mz.write(repo, "secret.py", b"x = 1  # type: ignore\n")
+        tmp_idx = tempfile.mkdtemp(prefix="sv-addf-")
+        try:
+            idx_file = os.path.join(tmp_idx, "index")
+            obj_dir = os.path.join(tmp_idx, "objects")
+            os.makedirs(obj_dir, exist_ok=True)
+            real_idx = gitio.git(repo, "rev-parse", "--git-path", "index").stdout.decode("utf-8").strip()
+            shutil.copyfile(real_idx if os.path.isabs(real_idx) else os.path.join(repo, real_idx), idx_file)
+            real_obj = gitio.git(repo, "rev-parse", "--git-path", "objects").stdout.decode("utf-8").strip()
+            env = dict(os.environ, GIT_INDEX_FILE=idx_file, GIT_OBJECT_DIRECTORY=obj_dir,
+                       GIT_ALTERNATE_OBJECT_DIRECTORIES=real_obj if os.path.isabs(real_obj)
+                       else os.path.abspath(os.path.join(repo, real_obj)))
+            subprocess.run(["git", "-C", repo, "add", "-f", "secret.py"], env=env, check=True)
+            res = scanners.scan(repo, st["base"], pre_hashes=st["pre_hashes"],
+                                commit_set={"paths": ["secret.py"], "index": idx_file, "objects": obj_dir})
+        finally:
+            mz.remove(tmp_idx)
+        out.append(("scanners.scan catches git add -f gitignored file in commit_set",
+                    any(h["path"] == "secret.py" for h in res["added"]["hits"])))
+    finally:
+        mz.remove(repo)
+    return out
+
+
 SCENARIOS = [sc_lock_and_crlf, sc_dirty_worktree, sc_manifest, sc_unborn_and_cli, sc_cli_flow,
              sc_resnapshot_keeps_lock, sc_stash_revert_caught, sc_stash_failed_falls_back_to_head,
              sc_manifest_self_approval, sc_template_added_in_task, sc_base_override, sc_conftest_autolock,
              sc_rebase_pre, sc_late_snapshot, sc_scan_removed_forms, sc_commit_set, sc_json_ascii,
              sc_stale_snapshot_auto_archive, sc_index_worktree_desync, sc_late_snapshot_touched,
-             sc_relock_and_lock_bounds, sc_tier3_state_and_guard, sc_weight_budget,
+             sc_relock_and_lock_bounds, sc_tier3_state_and_guard, sc_v313_regressions, sc_weight_budget,
              sc_version_consistency, sc_not_covered_consistent, sc_docs_counts] + MANIFEST_ABSENT
 
 

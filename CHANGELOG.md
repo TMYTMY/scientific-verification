@@ -2,6 +2,41 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
+## v3.13.0
+
+### Fixed — production log bugs, multi-profile support, cold-cache latency, bypass closures, and diagnostics
+
+- **False positive on `assert_pass` (log L53)**: `scanners.ASSERTION` now requires call parens or Rust macro `!` for
+  `assert_*`/`assertX`, skips `def`/`fn`/`function`/`class`/`import`/`from` lines in `_assert_entries`, and scopes
+  bare `assert_<name>(` to test files; added clean control `P20` (locked in `harness/mutants/LOCK`).
+- **Redirections & heredocs in `sv-gate`**: `_scan_shell` / `_extract_paren_sub` handle heredocs as opaque payloads;
+  `_strip_redirections` drops unquoted redirections (`2>&1`, `>file`, `<<'EOF'`) before git parsing and commit-set
+  simulation, eliminating spurious `all_sentinel = True` fallbacks; `_parse_commit_args` adds `-S`/`-u`/
+  `--untracked-files`, scopes `git add` steps to the target repo, and uses the commit's own `cwd`.
+- **`auto-snapshot` timeout safety & large-repo latency**: `_current_head` distinguishes confirmed unborn HEAD (`""`)
+  from timeout/error (`None`); `_auto_snapshot` never archives a live snapshot on timeout/error and logs `trigger`;
+  `_toplevel` walks `.git` dirs with zero subprocesses; `_commit_set_file` fast-paths unmodified index commits;
+  `gitio.file_sha` streams in 64 KiB chunks; `ensure_excluded` fast-paths existing entries; `_pre_fields`
+  parallelizes probes and untracked hashing; `cur_head` is cached across `cmd_snapshot`/`cmd_check`.
+- **Multi-profile Hermes support (`sv-log-2026-12-27.txt`)**: `_hermes_home()` resolves dynamically per call
+  (`HERMES_HOME` → inferred `<profile>` from `<profile>/plugins/sv-gate/` → `~/.hermes`); `install.sh` warns when
+  `$HERMES_HOME/config.yaml` omits `sv-gate`.
+- **`execute_code` AST precision (log L41)**: context-aware AST walk ignores non-executing sinks (`print`, `re.*`,
+  `json.*`, `logging.*`, `str` inspection, comparisons, asserts), handles list concatenation, and extracts `cwd=`.
+- **Gate integrity & bypass closures**: blocks chained file mutations before `git commit` (while allowing
+  `git checkout -b`/`git switch -c`/`git add`/`git config`), blocks direct edits/deletes of live `sv-state.json` /
+  `sv-lock-history`, preserves `lock_history` across repeated `snapshot --force`, rejects `snapshot --tier3` after
+  prior `LOCK`/`lock_history`, captures `--git-dir`/`--work-tree`/`GIT_DIR`/`GIT_WORK_TREE`, closes `git add -f`
+  gitignored files in `scanners.scan`, and fixes Windows `core.autocrlf=true` in `manifest._template_index_drift`.
+- **Diagnostics, redaction & docs**: fixes `_fail_lines` (`old_line`, `[rule]`, `manifest.reasons`, violation labels),
+  fixes stale `check --tier3` message to `lock --tier3`, adds `_redact_command` and `rebased_paths` logging, rewords
+  `late_snapshot` warning about `--rebase-pre`, emits `skipped_undecodable` and `head_moved`, narrows Python `noqa`
+  hint, deduplicates `_walk_shell`, checks `plugin.yaml` version in `sc_version_consistency`, moves `test-uncollected`
+  doc line to `scan_removed`, and adds retroactive-gate + live-service Gate 0B guidance in `references/coding.md`.
+- **Tests**: added `P20`, `sc_v313_regressions`, meta mutants `M61`–`M65`, and plugin tests `T41`–`T50`.
+
+`selftest` 96/96, 0/41, 137/137 scenarios; `selftest --meta`: 65/65. 47 plugin tests.
+
 ## v3.12.0
 
 ### Fixed — harness & sv-gate integrity bypasses, shell/AST parsing, and English unification

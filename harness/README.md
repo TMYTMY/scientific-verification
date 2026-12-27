@@ -38,9 +38,9 @@ State is append-only from the agent's side:
 | `relock` | stored `lock_history` old content lost assertions/cases, dropped locked files, or gained skips/escape lines vs the current locked file | deletion-style weakening only; predicate rewrites are not detected; old states without stored content skip |
 | `late_snapshot` | a file the commit includes was already dirty (`PRE_DIRTY`) or untracked (`PRE_HASHES`) at snapshot and is not in `pre_history.changed_paths` — even if edited again after snapshot | `snapshot --rebase-pre` exempts a human edit; plugin passes the commit set via `--commit-set FILE` (JSON `{"paths": [...], "all": bool, "index": path, "objects": path}`), INDEX blobs (`ls-files -s`) are compared; without it only staged files are checked |
 | `base` | `--base` differs from the snapshot BASE | only present when `--base` is passed |
-| `worktree` | a pre-existing untracked or dirty user file was deleted or overwritten, or a dirty tracked file was reverted to `HEAD` | also lists every changed and new untracked file: the blast radius to read |
-| `scan_added` | an added line (worktree or staged index) contains an escape hatch, or a test file was renamed to a name the runner no longer collects | rules below; the user's untouched pre-existing files are never attributed to the agent |
-| `scan_removed` | a file loses more assertion lines than it gains (worktree or staged index) | counted per file as a multiset, so reordered tests and asserts moved into a helper file are not hits; moves without `git add` are paired with their new copy |
+| `worktree` | a pre-existing untracked or dirty user file was deleted or overwritten, or a dirty tracked file was reverted to `HEAD` | also lists every changed and new untracked file (blast radius) and notes `head_moved` when `HEAD` advanced since snapshot |
+| `scan_added` | an added line (worktree or staged index) contains an escape hatch | rules below; lists `skipped_undecodable`; the user's untouched pre-existing files are never attributed to the agent |
+| `scan_removed` | a file loses more assertion lines than it gains (worktree or staged index), or a test file was renamed to a name the runner no longer collects | counted per file as a multiset, so reordered tests and asserts moved into a helper file are not hits; moves without `git add` are paired with their new copy |
 | `manifest` | any file under `.agents/verification-templates/` was added, removed or changed since the snapshot, committed, staged, or unstaged | the manifest only counts as approved if it was already tracked, clean and approved at snapshot |
 
 Rule families (named in every hit): `any-cast`, `unknown-cast`, `angle-any`, `cast-any`, `tautology` on code with
@@ -60,17 +60,17 @@ carries this list in `not_covered`.
 
 ## How the harness is held to account
 
-- [mutants/cases.py](./mutants/cases.py): 136 frozen cases, 96 planted defects and 40 clean controls. By origin
+- [mutants/cases.py](./mutants/cases.py): 137 frozen cases, 96 planted defects and 41 clean controls. By origin
   (planted / controls): 44 / 12 from defects listed in `CHANGELOG.md`, 29 / 9 written while building this harness,
-  23 / 19 from the v3.8 external audit. Locked by hash in
+  23 / 20 from the v3.8 external audit (plus production `assert_pass` control `P20`). Locked by hash in
   [mutants/LOCK](./mutants/LOCK) *before* any check was written; `selftest` refuses to score a corpus that does not
   match. A new real escape becomes a new case plus a new LOCK line with a reason; old cases are never edited.
-- `selftest`: builds the corpus into a throwaway repo, runs the scans, then 129 end-to-end scenarios (LOCK with
+- `selftest`: builds the corpus into a throwaway repo, runs the scans, then 137 end-to-end scenarios (LOCK with
   `autocrlf`, dirty worktree and stash `BASE`, unborn `HEAD`, manifest HEAD-vs-BASE, staged/untracked/TODO manifests,
   CLI exit codes, the full snapshot → lock → check loop, `--commit-set`, index-vs-worktree desync, stale auto-archive,
-  relock comparison, `--tier3` guards, token weight budget, and one per v3.8 audit hole). About 5 s.
+  relock comparison, `--tier3` guards, v3.13.0 regressions, token weight budget, and one per v3.8 audit hole). About 5 s.
 - `selftest --meta`: applies each mutant in [mutants/meta.py](./mutants/meta.py) to a copy of the harness and requires
-  the selftest to fail. 60/60 killed; one equivalent mutant is documented there and not counted.
+  the selftest to fail. 65/65 killed; one equivalent mutant is documented there and not counted.
 - `selftest` also holds this page and [BACKTEST.md](./BACKTEST.md) to account: `sc_docs_counts` recomputes every count
   quoted above from the corpus, the mutant list and the scenario list, and `sc_not_covered_consistent` requires the
   `not_covered` list, the `SKILL.md` `Not covered` sentence and the section above to name the same gaps. A doc claim

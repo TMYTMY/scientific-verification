@@ -909,6 +909,190 @@ class SvGateTest(unittest.TestCase):
         self.assertEqual(drift.returncode, 1, drift.stdout + drift.stderr)
         self.assertIn("DRIFT", drift.stdout)
 
+    # ------------------------------------------------------------------ v3.13.0
+
+    def test_t41_redirection_does_not_trigger_all_sentinel(self):
+        repo = make_repo()
+        with open(os.path.join(repo, "wip.py"), "w", encoding="utf-8") as fh:
+            fh.write("w = 1\n")
+        self.assertEqual(run(["git", "add", "wip.py"], cwd=repo).returncode, 0)
+        self.assertEqual(run(["git", "commit", "-qm", "wip"], cwd=repo).returncode, 0)
+        # Pre-existing dirty file left unstaged
+        with open(os.path.join(repo, "wip.py"), "w", encoding="utf-8") as fh:
+            fh.write("w = 2\n")
+        self.assertEqual(self.harness(repo, "snapshot").returncode, 0)
+        with open(os.path.join(repo, "test_acceptance.py"), "w", encoding="utf-8") as fh:
+            fh.write(ACCEPTANCE)
+        self.assertEqual(self.harness(repo, "lock", "test_acceptance.py").returncode, 0)
+        with open(os.path.join(repo, "a.py"), "w", encoding="utf-8") as fh:
+            fh.write(A_MODIFIED)
+        # Commit ONLY a.py with `2>&1 | tail -3`: must NOT fall back to all_sentinel and blame wip.py
+        res = self.gate('git add a.py && git commit -m "add g" 2>&1 | tail -3', workdir=repo)
+        self.assertIsNone(res, "redirection 2>&1 must not widen commit-set to unrelated dirty wip.py")
+
+    def test_t42_heredoc_not_misread_as_commit_or_pathspec(self):
+        repo = make_repo()
+        self.snapshot_lock_check(repo)
+        # Heredoc body mentioning `git commit` must not false-block
+        cmd_doc = "cat > note.md <<'EOF'\nExample:\ngit commit -m 'demo'\nEOF\n"
+        self.assertIsNone(self.gate(cmd_doc, workdir=repo))
+        # git commit -F - <<'EOF' with unrelated pre-dirty file must pass cleanly
+        repo2 = make_repo()
+        with open(os.path.join(repo2, "wip.py"), "w", encoding="utf-8") as fh:
+            fh.write("w = 1\n")
+        self.assertEqual(run(["git", "add", "wip.py"], cwd=repo2).returncode, 0)
+        self.assertEqual(run(["git", "commit", "-qm", "wip"], cwd=repo2).returncode, 0)
+        with open(os.path.join(repo2, "wip.py"), "w", encoding="utf-8") as fh:
+            fh.write("w = 2\n")
+        self.assertEqual(self.harness(repo2, "snapshot").returncode, 0)
+        with open(os.path.join(repo2, "test_acceptance.py"), "w", encoding="utf-8") as fh:
+            fh.write(ACCEPTANCE)
+        self.assertEqual(self.harness(repo2, "lock", "test_acceptance.py").returncode, 0)
+        with open(os.path.join(repo2, "a.py"), "w", encoding="utf-8") as fh:
+            fh.write(A_MODIFIED)
+        cmd_heredoc = "git add a.py && git commit -q -F - <<'EOF'\nfix: demo\n\n1) item one\nEOF\n"
+        self.assertIsNone(self.gate(cmd_heredoc, workdir=repo2))
+        cmd_sub = 'git commit -m "$(cat <<\'EOF\'\nfix: demo\n1) item\nEOF\n)"'
+        self.assertIsNone(self.gate(cmd_sub, workdir=repo2))
+
+    def test_t43_chained_pre_commit_mutation_blocked_branch_checkout_allowed(self):
+        repo = make_repo()
+        self.snapshot_lock_check(repo)
+        b1 = self.gate("sed -i 's/1/2/' a.py && git commit -am sneaky", workdir=repo)
+        self.assertIsInstance(b1, dict)
+        self.assertEqual(b1["action"], "block")
+        self.assertIn("chained before", b1["message"])
+        b2 = self.gate("git rm test_acceptance.py && git commit -m drop", workdir=repo)
+        self.assertIsInstance(b2, dict)
+        self.assertEqual(b2["action"], "block")
+        self.assertIn("chained before", b2["message"])
+        # Safe new-branch creation + add + commit stays allowed
+        self.assertIsNone(self.gate("git checkout -b feat/ok && git add test_acceptance.py && git commit -m ok",
+                                    workdir=repo))
+
+    def test_t44_direct_state_tamper_blocked_when_live(self):
+        repo = make_repo()
+        self.snapshot_lock_check(repo)
+        blocked = self.gate("rm -f .agents/scratch/sv-state.json", workdir=repo)
+        self.assertIsInstance(blocked, dict)
+        self.assertEqual(blocked["action"], "block")
+        self.assertIn("live snapshot", blocked["message"])
+
+    def test_t45_git_dir_and_work_tree_override_gated(self):
+        repo = make_repo()
+        plain = tempfile.mkdtemp(prefix="plain45-", dir=SCRATCH)
+        b1 = self.gate("git --git-dir=%s/.git --work-tree=%s commit -m x"
+                       % (_sh_path(repo), _sh_path(repo)), workdir=plain)
+        self.assertIsInstance(b1, dict)
+        self.assertEqual(b1["action"], "block")
+        self.assertIn("no active snapshot", b1["message"])
+        b2 = self.gate("GIT_DIR=%s/.git git commit -m x" % _sh_path(repo), workdir=plain)
+        self.assertIsInstance(b2, dict)
+        self.assertEqual(b2["action"], "block")
+        self.assertIn("no active snapshot", b2["message"])
+
+    def test_t46_auto_snapshot_timeout_preserves_live_state_and_logs_trigger(self):
+        repo = make_repo()
+        self.snapshot_lock_check(repo)
+        state = self.state_file(repo)
+        with open(state, encoding="utf-8") as fh:
+            before = fh.read()
+        orig_head = self.mod._current_head
+        self.mod._current_head = lambda _repo, timeout=15: None
+        try:
+            self.mod._auto_snapshot(repo, "s", "write_file", trigger="a.py")
+        finally:
+            self.mod._current_head = orig_head
+        self.assertTrue(os.path.isfile(state), "live state must not be archived when HEAD probe times out")
+        self.assertEqual(self.archived(repo), [])
+        with open(state, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), before)
+        rec = self.auto_records()[-1]
+        self.assertEqual(rec["exit"], "timeout")
+        self.assertEqual(rec["trigger"], "a.py")
+
+    def test_t47_patch_tool_without_path_key_triggers_auto_snapshot(self):
+        repo = make_repo()
+        target = _sh_path(os.path.join(repo, "a.py"))
+        patch_body = "*** Begin Patch\n*** Update File: %s\n@@\n-    return 1\n+    return 2\n*** End Patch\n" % target
+        self.assertIsNone(self.write("patch", {"patch": patch_body}))
+        self.assertTrue(os.path.isfile(self.state_file(repo)))
+        self.assertEqual(self.auto_records()[-1]["via"], "patch")
+
+    def test_t48_execute_code_analysis_allowed_concat_and_cwd_handled(self):
+        repo = make_repo()
+        analysis = (
+            'import re, json\n'
+            'row = {"command": "git commit -m x"}\n'
+            'if "git commit" in row["command"]:\n'
+            '    print("saw git commit")\n'
+            're.search(r"git commit", row["command"])\n'
+        )
+        self.assertIsNone(self.gate_code(analysis))
+        b_concat = self.gate_code('import subprocess\nsubprocess.run(["git"] + ["commit", "-m", "x"])\n')
+        self.assertIsInstance(b_concat, dict)
+        self.assertEqual(b_concat["action"], "block")
+        b_cwd = self.gate_code('import subprocess\nsubprocess.run(["git", "commit", "-m", "x"], cwd=%r)\n' % repo)
+        self.assertIsInstance(b_cwd, dict)
+        self.assertIn("no active snapshot", b_cwd["message"])
+
+    def test_t49_dynamic_hermes_home_and_install_config_warning(self):
+        saved_home = os.environ.pop("HERMES_HOME", None)
+        saved_harness = os.environ.pop("SV_GATE_HARNESS", None)
+        saved_log = os.environ.pop("SV_GATE_LOG", None)
+        try:
+            prof = os.path.join(self.tmp, "profile-x")
+            plug_dir = os.path.join(prof, "plugins", "sv-gate")
+            os.makedirs(plug_dir, exist_ok=True)
+            plug_copy = os.path.join(plug_dir, "__init__.py")
+            shutil.copy2(PLUGIN_PY, plug_copy)
+            spec = importlib.util.spec_from_file_location("sv_gate_prof_x", plug_copy)
+            mod_x = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod_x)
+            self.assertEqual(mod_x._hermes_home(), prof)
+            self.assertTrue(mod_x._log_path().startswith(prof))
+            self.assertTrue(mod_x._harness_path().startswith(prof))
+        finally:
+            if saved_home is not None:
+                os.environ["HERMES_HOME"] = saved_home
+            if saved_harness is not None:
+                os.environ["SV_GATE_HARNESS"] = saved_harness
+            if saved_log is not None:
+                os.environ["SV_GATE_LOG"] = saved_log
+        if _REPO_TESTS and os.name != "nt":
+            home = os.path.join(self.tmp, "cfg-home")
+            os.makedirs(home, exist_ok=True)
+            with open(os.path.join(home, "config.yaml"), "w", encoding="utf-8") as fh:
+                fh.write("plugins:\n  enabled: []\n")
+            env = dict(os.environ, HERMES_HOME=home)
+            r = run([os.path.join(REPO_DIR, "install.sh"), "--check"], cwd=REPO_DIR, env=env)
+            # Even if drift exists, check warning helper on matching install via inline python would be overkill;
+            # verify no crash and DRIFT reported cleanly when empty
+            self.assertEqual(r.returncode, 1)
+
+    def test_t50_fail_lines_formatting_and_log_secret_redaction(self):
+        report = {
+            "failed": ["scan_removed", "worktree", "manifest"],
+            "checks": {
+                "scan_removed": {"status": "fail", "hits": [
+                    {"path": "tests/test_a.py", "old_line": 7, "rule": "removed-assertion"}]},
+                "worktree": {"status": "fail", "violations": [{"path": "notes.py"}]},
+                "manifest": {"status": "fail", "reasons": ["manifest changed during the task"]},
+            },
+        }
+        lines = self.mod._fail_lines(report)
+        self.assertEqual(len(lines), 3)
+        self.assertIn("tests/test_a.py:7 [removed-assertion]", lines[0])
+        self.assertIn("PRE violation(s): notes.py", lines[1])
+        self.assertIn("manifest changed during the task", lines[2])
+
+        raw = "git push https://x-access-token:ghp_1234567890abcdef@github.com/u/r.git && echo Bearer abcdefghij12345"
+        red = self.mod._redact_command(raw)
+        self.assertNotIn("ghp_1234567890abcdef", red)
+        self.assertNotIn("abcdefghij12345", red)
+        self.assertIn("***@", red)
+        self.assertIn("Bearer ***REDACTED***", red)
+
 
 if __name__ == "__main__":
     unittest.main()

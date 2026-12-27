@@ -69,11 +69,13 @@ SCOPED_RULES = [  # (rule, regex, which paths it is the whole story for): a name
 EXTRA_RULES = [  # regexes with their own capture group cannot join the named-group union
     ("tautology", re.compile(r"\bassert\w*\s*\(\s*([A-Za-z_]\w*)\s*,\s*\1\s*\)")),
 ]
+_DEF_OR_IMPORT = re.compile(r"^\s*(?:async\s+)?(?:def|fn|function|class|import|from)\b")
 ASSERTION = re.compile(
-    r"\bassert(?:_[A-Za-z0-9_]+|[A-Z][A-Za-z0-9_]*)?\b|\bdebug_assert\w*!|\bAssert\.\w+\s*\("
-    r"|\b(?:require|assert)\.[A-Z]\w*\s*\(|\b[tb]\.(?:Fatal|Error)f?\s*\(|\bpytest\.raises\s*\(")
-TEST_ASSERTION = re.compile(  # matcher syntax: in production code `.expect(`/`.should` are ordinary method calls
-    r"\bexpect\s*\(|\.should\b|\.(?:toBe|toEqual|toStrictEqual|toMatch|toContain|toThrow|toHave)\w*\s*\(")
+    r"\bassert\b(?!\s*=)|\b(?:debug_)?assert(?:_[A-Za-z0-9_]+)?!|\bassert[A-Z][A-Za-z0-9_]*\s*\("
+    r"|\bAssert\.\w+\s*\(|\b(?:require|assert)\.[A-Z]\w*\s*\(|\b[tb]\.(?:Fatal|Error)f?\s*\(|\bpytest\.raises\s*\(")
+TEST_ASSERTION = re.compile(  # matcher/helper syntax: in production code `.expect(`/`.should`/`assert_foo(` can be normal code
+    r"\bassert_[A-Za-z0-9_]+\s*\(|\bexpect\s*\(|\.should\b"
+    r"|\.(?:toBe|toEqual|toStrictEqual|toMatch|toContain|toThrow|toHave)\w*\s*\(")
 RAISE = re.compile(r"^\s*(?:raise\b|throw\b)")
 CASE_LINE = re.compile(r"^\s*(?:async\s+)?(?:def\s+test\w*\s*\(|class\s+Test\w*\s*\("
                        r"|(?:it|test|describe|context)\s*\(\s*['\"`])")
@@ -292,7 +294,7 @@ def _added_hits(doc, linenos):
                 or (cfg and _rule(_CONFIG, CONFIG_RULES, raw[n - 1])) or _scoped_rule(scoped, raw[n - 1]))
         if rule:
             hit = dict(path=doc.path, line=n, rule=rule, text=raw[n - 1].strip()[:200])
-            if rule == "lint-disable":
+            if rule == "lint-disable" and doc.path.lower().endswith((".py", ".pyi", ".pyw")) and "noqa" in raw[n - 1].lower():
                 hit["hint"] = ("put sys.path.insert(...) before the imports so no '# noqa: E402' "
                                "(or other lint-disable) is needed")
             hits.append(hit)
@@ -317,6 +319,8 @@ def _assert_entries(doc, linenos, loose):
     out = []
     for n in linenos:
         if 0 < n <= len(code):
+            if _DEF_OR_IMPORT.match(raw[n - 1]):
+                continue
             line = code[n - 1]
             if ASSERTION.search(line) or (loose and TEST_ASSERTION.search(line)):
                 out.append((n, line.strip()))
@@ -395,7 +399,8 @@ def _pair_moves(deleted, new_docs):
 
 
 # ---------------------------------------------------------------------------------------------------------- scan
-def scan(repo, base, pre_hashes=None, include_docs=False, exclude=(), head_fallback=False, commit_set=None):
+def scan(repo, base, pre_hashes=None, include_docs=False, exclude=(), head_fallback=False, commit_set=None,
+         cur_head=None):
     """Scan the worktree (and any differing staged index blobs) against ``base``.
 
     ``pre_hashes`` ({path: blob sha}) marks pre-existing untracked/dirty files: unchanged ones are the user's,
@@ -515,16 +520,20 @@ def scan(repo, base, pre_hashes=None, include_docs=False, exclude=(), head_fallb
     renamed.update({new.path: op for op, (_, new) in pairs.items()})
 
     # Close index-vs-worktree desync: scan staged blobs for files that are staged (or in commit_set)
-    # and whose index content differs from worktree. Avoids blaming unstaged edits against a stash BASE.
+    # and whose index content differs from worktree OR that were absent from worktree scan (e.g. git add -f).
     idx_env = gitio.index_env(repo, commit_set)
     wt_idx_diff = set(gitio.split_z(gitio.git(repo, "diff", "--name-only", "-z", env=idx_env).stdout))
-    if wt_idx_diff:
-        if gitio.head(repo):
+    cs_paths = set((commit_set or {}).get("paths") or [])
+    if wt_idx_diff or cs_paths or idx_env is not None:
+        actual_head = gitio.head(repo) if cur_head is None else cur_head
+        if actual_head:
             staged_changed = set(gitio.split_z(
                 gitio.git(repo, "diff", "--cached", "--name-only", "-z", "HEAD", env=idx_env).stdout))
         else:
             staged_changed = set(gitio.split_z(gitio.git(repo, "ls-files", "-z", env=idx_env).stdout))
-        idx_scope = (staged_changed | set((commit_set or {}).get("paths") or [])) & wt_idx_diff
+        all_staged = staged_changed | cs_paths
+        missing_from_wt = all_staged - set(changed)
+        idx_scope = (all_staged & wt_idx_diff) | missing_from_wt
     else:
         idx_scope = set()
     if idx_scope:
