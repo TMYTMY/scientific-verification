@@ -604,7 +604,9 @@ class SvGateTest(unittest.TestCase):
             fh.write("def test_calc():\n    assert f() == 1\n    assert f() == 2\n")
         self.assertEqual(run(["git", "add", "-A"], cwd=repo).returncode, 0)
         self.assertEqual(run(["git", "commit", "-qm", "add test"], cwd=repo).returncode, 0)
-        self.assertEqual(self.harness(repo, "snapshot").returncode, 0)
+        snap = self.harness(repo, "snapshot")
+        if snap.returncode != 0:
+            self.fail("DEBUG snapshot rc=%d repo=%r stdout=%r stderr=%r" % (snap.returncode, repo, snap.stdout, snap.stderr))
         self.assertEqual(self.harness(repo, "lock", "tests/test_calc.py").returncode, 0)
         with open(test_path, "w", encoding="utf-8") as fh:
             fh.write("def test_calc():\n    assert f() == 1\n")
