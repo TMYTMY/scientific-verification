@@ -90,19 +90,23 @@ def ensure_excluded(repo):
     t = b.decode("utf-16" if b[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig", errors="replace")
     if EXCLUDE_PATTERN not in t.splitlines():
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w", encoding="utf-8", newline="\n") as f:
+        tmp = p + ".sv-tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             f.write(t + ("" if t.endswith("\n") or not t else "\n") + EXCLUDE_PATTERN + "\n")
+        os.replace(tmp, p)  # atomic: a concurrent git reader sees the old or the new file, never a truncated one
     r = gitio.git(repo, "check-ignore", "-q", ".agents/scratch/x", ok=(0, 1))
     return r.returncode == 0
 
 
 def _pre_fields(root, cur_head=_UNSET):
     """BASE / PRE_STATUS / PRE_HASHES / PRE_DIRTY for the current worktree. Never mutates the worktree."""
-    with ThreadPoolExecutor(max_workers=3) as ex:
-        f_excl = ex.submit(ensure_excluded, root)
+    # ensure_excluded() writes .git/info/exclude, so it must finish BEFORE any git process reads that file:
+    # running it in parallel with `git status` let status open the half-written exclude and die with
+    # GitError "fatal: cannot use .git/info/exclude as an exclude file" (exit 128 -> harness exit 1).
+    excluded = ensure_excluded(root)
+    with ThreadPoolExecutor(max_workers=2) as ex:
         f_st = ex.submit(gitio.status, root)
         f_h = ex.submit(gitio.head, root) if cur_head is _UNSET else None
-        excluded = f_excl.result()
         st = f_st.result()
         h = f_h.result() if f_h is not None else cur_head
     tracked_dirty = [p for xy, p in st if xy != "??"]
