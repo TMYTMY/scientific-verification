@@ -34,6 +34,10 @@ All notable changes to this skill. Version numbers follow the skill's own frontm
   hint, deduplicates `_walk_shell`, checks `plugin.yaml` version in `sc_version_consistency`, moves `test-uncollected`
   doc line to `scan_removed`, and adds retroactive-gate + live-service Gate 0B guidance in `references/coding.md`.
 - **Tests**: added `P20`, `sc_v313_regressions`, meta mutants `M61`–`M65`, and plugin tests `T41`–`T50`.
+- **Snapshot exclude-file race (CI flake, fixed by #5)**: `_pre_fields` now completes `ensure_excluded()` before
+  starting the `git status`/`head` pool and swaps `.git/info/exclude` in with `os.replace`, so a concurrent
+  `git status` can no longer open a truncated exclude file and abort with `fatal: cannot use .git/info/exclude as an
+  exclude file` (exit 128 → `snapshot` exit 1; surfaced as intermittent T28/T34 failures on macOS/Windows CI).
 
 `selftest` 96/96, 0/41, 137/137 scenarios; `selftest --meta`: 65/65. 47 plugin tests.
 
