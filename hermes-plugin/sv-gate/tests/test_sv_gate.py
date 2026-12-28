@@ -174,7 +174,12 @@ class SvGateTest(unittest.TestCase):
             return []
 
     def harness(self, repo, *argv):
-        return run([sys.executable, "-B", HARNESS, *argv], cwd=repo)
+        r = run([sys.executable, "-B", HARNESS, *argv], cwd=repo)
+        if r.returncode != 0:
+            sys.stderr.write("DEBUG harness fail argv=%r repo=%r rc=%r\nstdout=%r\nstderr=%r\nargv0=%r harness=%r\n"
+                             % (argv, repo, r.returncode, r.stdout, r.stderr, sys.argv, HARNESS))
+            sys.stderr.flush()
+        return r
 
     def snapshot_lock_check(self, repo):
         self.assertEqual(self.harness(repo, "snapshot").returncode, 0)
