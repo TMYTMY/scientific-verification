@@ -103,5 +103,8 @@ harness. From a skill-repo clone the default is `../../harness/run.py` next to t
 (`SV_GATE_TEST_HARNESS` is not required). An installed plugin copy uses `$SV_GATE_TEST_HARNESS`
 when that repo-relative path is absent.
 
-Known gaps: `ssh host git …`, `docker exec … git …` and a commit made inside a shell script still
-bypass the gate (`execute_code` is covered).
+Known gaps: `ssh host git …`, `docker exec … git …`, commits made inside a shell script, and
+`source`/`.` still bypass the gate (`execute_code` is covered). `git merge`, `cherry-pick`,
+`rebase`, `am`, and `pull` produce commits but are not gated (they move existing commits or apply
+external patches). State-file protection is best effort; the real fallback is `late_snapshot`
+together with the Task Card `LOCK` digest.

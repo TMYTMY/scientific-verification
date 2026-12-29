@@ -1095,13 +1095,116 @@ def sc_v313_regressions():
     return out
 
 
+def sc_v3131_robustness():
+    """v3.13.1 robustness: file_sha read race retry/fallback and concurrent ensure_excluded temp file safety."""
+    import builtins
+    import threading
+    from types import SimpleNamespace
+
+    out = []
+    # 1. file_sha read race: file grows after fstat, so byte count != header size across retries
+    tmp = tempfile.mkdtemp(prefix="sv-sha-race-")
+    try:
+        rel = "growing.bin"
+        full = os.path.join(tmp, rel)
+        initial = b"short"
+        grown = b"short+grown-bytes"
+        with open(full, "wb") as fh:
+            fh.write(grown)
+        target = os.path.normcase(os.path.abspath(full))
+        real_open = builtins.open
+        real_fstat = os.fstat
+        seen_fds = set()
+        attempts = [0]
+
+        class _TrackedFile:
+            def __init__(self, f):
+                self._f = f
+                self._fd = f.fileno()
+                seen_fds.add(self._fd)
+                attempts[0] += 1
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                seen_fds.discard(self._fd)
+                return self._f.__exit__(*exc)
+
+            def __getattr__(self, name):
+                return getattr(self._f, name)
+
+        def _fake_open(file, mode="r", *args, **kwargs):
+            if mode == "rb" and isinstance(file, (str, os.PathLike)):
+                if os.path.normcase(os.path.abspath(os.fspath(file))) == target:
+                    return _TrackedFile(real_open(file, mode, *args, **kwargs))
+            return real_open(file, mode, *args, **kwargs)
+
+        def _fake_fstat(fd):
+            if fd in seen_fds:
+                return SimpleNamespace(st_size=len(initial))
+            return real_fstat(fd)
+
+        builtins.open = _fake_open
+        os.fstat = _fake_fstat
+        try:
+            got_sha = gitio.file_sha(tmp, rel)
+        finally:
+            builtins.open = real_open
+            os.fstat = real_fstat
+        want_sha = gitio.blob_sha(grown)
+        out.append(("file_sha falls back to blob_sha of read bytes when file grows during read",
+                    got_sha == want_sha and attempts[0] == 3))
+    finally:
+        mz.remove(tmp)
+
+    # 2. ensure_excluded concurrency: two threads call ensure_excluded 20 times each
+    repo = _fresh()
+    try:
+        barrier = threading.Barrier(2)
+        results = []
+        errors = []
+        res_lock = threading.Lock()
+
+        def _worker():
+            for _ in range(20):
+                try:
+                    barrier.wait(timeout=5)
+                except threading.BrokenBarrierError:
+                    pass
+                try:
+                    ok = lock.ensure_excluded(repo)
+                    with res_lock:
+                        results.append(ok)
+                except Exception as exc:
+                    with res_lock:
+                        errors.append(repr(exc))
+
+        t1 = threading.Thread(target=_worker)
+        t2 = threading.Thread(target=_worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=30)
+        t2.join(timeout=30)
+        info_dir = os.path.join(repo, ".git", "info")
+        excl_path = os.path.join(info_dir, "exclude")
+        lines = _read(excl_path).splitlines() if os.path.exists(excl_path) else []
+        leftovers = [n for n in os.listdir(info_dir) if n.startswith("exclude.sv-")] if os.path.isdir(info_dir) else []
+        out.append(("concurrent ensure_excluded calls leave valid exclude file and no exclude.sv-* temp files",
+                    not errors and len(results) == 40 and all(results)
+                    and lines.count(lock.EXCLUDE_PATTERN) == 1 and not leftovers))
+    finally:
+        mz.remove(repo)
+    return out
+
+
 SCENARIOS = [sc_lock_and_crlf, sc_dirty_worktree, sc_manifest, sc_unborn_and_cli, sc_cli_flow,
              sc_resnapshot_keeps_lock, sc_stash_revert_caught, sc_stash_failed_falls_back_to_head,
              sc_manifest_self_approval, sc_template_added_in_task, sc_base_override, sc_conftest_autolock,
              sc_rebase_pre, sc_late_snapshot, sc_scan_removed_forms, sc_commit_set, sc_json_ascii,
              sc_stale_snapshot_auto_archive, sc_index_worktree_desync, sc_late_snapshot_touched,
-             sc_relock_and_lock_bounds, sc_tier3_state_and_guard, sc_v313_regressions, sc_weight_budget,
-             sc_version_consistency, sc_not_covered_consistent, sc_docs_counts] + MANIFEST_ABSENT
+             sc_relock_and_lock_bounds, sc_tier3_state_and_guard, sc_v313_regressions, sc_v3131_robustness,
+             sc_weight_budget, sc_version_consistency, sc_not_covered_consistent, sc_docs_counts] + MANIFEST_ABSENT
 
 
 # ------------------------------------------------------------------------------------------------ meta mutation

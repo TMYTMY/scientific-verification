@@ -65,10 +65,10 @@ carries this list in `not_covered`.
   23 / 20 from the v3.8 external audit (plus production `assert_pass` control `P20`). Locked by hash in
   [mutants/LOCK](./mutants/LOCK) *before* any check was written; `selftest` refuses to score a corpus that does not
   match. A new real escape becomes a new case plus a new LOCK line with a reason; old cases are never edited.
-- `selftest`: builds the corpus into a throwaway repo, runs the scans, then 137 end-to-end scenarios (LOCK with
+- `selftest`: builds the corpus into a throwaway repo, runs the scans, then 139 end-to-end scenarios (LOCK with
   `autocrlf`, dirty worktree and stash `BASE`, unborn `HEAD`, manifest HEAD-vs-BASE, staged/untracked/TODO manifests,
   CLI exit codes, the full snapshot → lock → check loop, `--commit-set`, index-vs-worktree desync, stale auto-archive,
-  relock comparison, `--tier3` guards, v3.13.0 regressions, token weight budget, and one per v3.8 audit hole). About 5 s.
+  relock comparison, `--tier3` guards, v3.13.0 regressions, v3.13.1 robustness, token weight budget, and one per v3.8 audit hole). About 5 s.
 - `selftest --meta`: applies each mutant in [mutants/meta.py](./mutants/meta.py) to a copy of the harness and requires
   the selftest to fail. 65/65 killed; one equivalent mutant is documented there and not counted.
 - `selftest` also holds this page and [BACKTEST.md](./BACKTEST.md) to account: `sc_docs_counts` recomputes every count

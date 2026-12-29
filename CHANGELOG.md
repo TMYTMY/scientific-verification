@@ -2,6 +2,54 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
+## v3.13.1
+
+### Fixed — sv-gate wrapper/alias/indirect bypasses, state protection, and harness robustness
+
+- **P0 — Prefix wrappers (`sv-gate`)**: replaced the single-word wrapper set with an option-spec table covering
+  `sudo`, `env` (including `-S` re-parse), `time`, `timeout` (consumes duration positional), `nice` (including `-N`),
+  `ionice`, `stdbuf`, `command` (`-v`/`-V` ignored), `nohup`, `exec`, and `builtin`, looping across stacked wrappers.
+  Added `xargs` option stripping and `find -exec`/`-execdir`/`-ok`/`-okdir` extraction (dynamic argv fails closed to
+  ALL). Unrecognized wrapper options fail closed with `UNPARSED_COMMIT_MSG` when `git` and `commit` appear as words.
+- **P1 — Indirect execution, aliases, and plumbing (`sv-gate`)**: recursively scans `eval` args (failing closed when
+  dynamic chars remain alongside `commit`); expands `toks[0]` with `_expand_path(..., local_vars)` (failing closed on
+  unresolved `$VAR` before `commit`); expands inline `git -c alias.X=...` (including `!` shell aliases); looks up
+  configured repo aliases (`git -C <repo> config --get alias.<sub>`, timeout 2 s) only for unrecognized subcommands
+  using cached `git --list-cmds=main,others`; blocks `commit-tree` (`BLOCKED_PLUMBING`) unless `[sv-skip: reason]` is
+  present (`update-ref` remains allowed); extends `execute_code` constant list tracking (`append`, `extend`, `+=`) and
+  adds a dynamic exec fallback (`EXEC_CODE_MSG`, docstrings exempt).
+- **P2 — Live state file protection (`sv-gate`)**: protects `<repo>/.agents/scratch/sv-state.json`,
+  `sv-lock-history/**`, and parent dirs (`.agents/scratch`, `.agents`) when live state exists: blocks `write_file` /
+  `patch` before auto-snapshot, resolves terminal write-segment paths/redirects against `cd_dir` / `workdir` via
+  `realpath` (failing closed on `cd_unresolved` with state keywords), blocks `git clean -x`/`-X` (allowing `-n`/
+  `--dry-run` and `-e .agents`/`--exclude=.agents/`), and adds best-effort Python write detection for `python -c` and
+  `execute_code` while keeping pure reads allowed.
+- **P3 — Harness robustness & cleanup**: `gitio.file_sha` now opens first and uses `os.fstat(f.fileno()).st_size`,
+  counts bytes read, retries up to 2 times on mismatch, and falls back to `blob_sha(f.read())`; `lock.ensure_excluded`
+  uses `tempfile.mkstemp(dir=info_dir, prefix="exclude.sv-")` with fd-leak protection and `finally` cleanup; removed
+  unused `_HOME`, `DEFAULT_HARNESS`, `DEFAULT_LOG`, and `DEFAULT_CONFIG` from `sv-gate` (kept `_SAFE_ENV_VARS`, used
+  by `_expand_path`); `_hermes_home()` logs `home_mismatch` once per process when `HERMES_HOME` differs from the
+  inferred `<profile>/plugins/sv-gate` home.
+- **Tests & CI**: added `sc_v3131_robustness` (2 scenario checks), plugin tests `T51`–`T65` (including the
+  `late_snapshot` e2e regression test and must-stay-allowed checks), updated meta mutant `M06` for the new `file_sha`
+  loop, and bumped CI actions to `actions/checkout@v5` and `actions/setup-python@v6`.
+
+### Corrections
+
+- Clarifies v3.13.0's claim "blocks direct edits/deletes of live `sv-state.json`": v3.13.0 only covered literal paths
+  in terminal commands; v3.13.1 hardens this across `write_file`/`patch`, resolved paths and parent directories,
+  `git clean -x/-X`, and best-effort Python writes.
+- Clarifies v3.12's claim "static local var expansion": v3.12 only applied it to paths, not command names; v3.13.1 now
+  applies it to `toks[0]`.
+
+### Open decision defaults applied
+
+- Unresolvable wrappers or aliases fail closed (block).
+- `git merge`, `cherry-pick`, `am`, and `rebase` remain ungated and are documented in Known gaps.
+- `_hermes_home()` keeps honoring `HERMES_HOME` and logs `home_mismatch` once per process without changing behavior.
+
+`selftest` 96/96, 0/41, 139/139 scenarios; `selftest --meta`: 65/65. 62 plugin tests.
+
 ## v3.13.0
 
 ### Fixed — production log bugs, multi-profile support, cold-cache latency, bypass closures, and diagnostics

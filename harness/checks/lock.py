@@ -7,6 +7,7 @@ import glob
 import hashlib
 import json
 import os
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -89,11 +90,24 @@ def ensure_excluded(repo):
     b = open(p, "rb").read() if os.path.exists(p) else b""
     t = b.decode("utf-16" if b[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig", errors="replace")
     if EXCLUDE_PATTERN not in t.splitlines():
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        tmp = p + ".sv-tmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write(t + ("" if t.endswith("\n") or not t else "\n") + EXCLUDE_PATTERN + "\n")
-        os.replace(tmp, p)  # atomic: a concurrent git reader sees the old or the new file, never a truncated one
+        info_dir = os.path.dirname(p)
+        os.makedirs(info_dir, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=info_dir, prefix="exclude.sv-")
+        try:
+            try:
+                f = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+            except BaseException:
+                os.close(fd)
+                raise
+            with f:
+                f.write(t + ("" if t.endswith("\n") or not t else "\n") + EXCLUDE_PATTERN + "\n")
+            os.replace(tmp, p)  # atomic: a concurrent git reader sees the old or the new file, never a truncated one
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
     r = gitio.git(repo, "check-ignore", "-q", ".agents/scratch/x", ok=(0, 1))
     return r.returncode == 0
 

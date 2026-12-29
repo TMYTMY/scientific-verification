@@ -1,7 +1,7 @@
 ---
 name: scientific-verification
 description: "Use when a code or data deliverable must be proven correct before it is called done: falsify, lock, replay. Skip: ad-hoc SQL."
-version: 3.13.0
+version: 3.13.1
 author: "TMYTMY"
 license: MIT
 platforms: [linux, macos, windows]
@@ -11,7 +11,7 @@ metadata:
     category: productivity
 ---
 
-# Scientific Verification Gate v3.13.0
+# Scientific Verification Gate v3.13.1
 
 Prove code/data/reports correct via falsifiable experiments, invariants, determinism. Pillars: **falsify first, orthogonal redundancy, invariants, hermetic replay**. Machine checks: [harness/](./harness/README.md) (run, never re-type).
 

@@ -1093,6 +1093,353 @@ class SvGateTest(unittest.TestCase):
         self.assertIn("***@", red)
         self.assertIn("Bearer ***REDACTED***", red)
 
+    def test_t51_wrapper_timeout_nice_stdbuf_ionice_gated(self):
+        repo = make_repo()
+        for cmd in (
+            "timeout 10 git commit -m x",
+            "timeout --foreground -k 5s 10s git commit -m x",
+            "nice git commit -m x",
+            "nice -n 5 git commit -m x",
+            "nice -5 git commit -m x",
+            "stdbuf -o0 git commit -m x",
+            "ionice -c 2 -n 7 git commit -m x",
+        ):
+            blocked = self.gate(cmd, workdir=repo)
+            self.assertIsInstance(blocked, dict, "expected block for: %s" % cmd)
+            self.assertEqual(blocked["action"], "block")
+            self.assertIn("no active snapshot", blocked["message"])
+        # Non-git wrapped commands must stay allowed
+        self.assertIsNone(self.gate("timeout 10 pytest", workdir=repo))
+        self.assertIsNone(self.gate("nice make", workdir=repo))
+        # Passing snapshot allows wrapped commit
+        self.snapshot_lock_check(repo)
+        self.assertIsNone(self.gate("timeout 10 git commit -m ok", workdir=repo))
+
+    def test_t52_wrapper_env_sudo_command_time_and_stacked_gated(self):
+        repo = make_repo()
+        for cmd in (
+            "env -i git commit -m x",
+            "env -u FOO git commit -m x",
+            'env -S "git commit -m x"',
+            "sudo -u me git commit -m x",
+            "sudo -n -E git commit -m x",
+            "command -p git commit -m x",
+            "time -p git commit -m x",
+            "sudo -u me timeout 5 nice -n 10 git commit -m x",
+        ):
+            blocked = self.gate(cmd, workdir=repo)
+            self.assertIsInstance(blocked, dict, "expected block for: %s" % cmd)
+            self.assertEqual(blocked["action"], "block")
+            self.assertIn("no active snapshot", blocked["message"])
+        # `command -v` / `-V` do not execute git
+        self.assertIsNone(self.gate("command -v git", workdir=repo))
+        self.assertIsNone(self.gate("command -V git commit", workdir=repo))
+        # Unknown wrapper option with git + commit words fails closed
+        b_unk = self.gate("sudo --unknown-opt git commit -m x", workdir=repo)
+        self.assertIsInstance(b_unk, dict)
+        self.assertEqual(b_unk["action"], "block")
+        self.assertIn("unparsed wrapper", b_unk["message"])
+
+    def test_t53_wrapper_xargs_and_find_exec_gated_with_dynamic_argv(self):
+        repo = make_repo()
+        for cmd in (
+            "echo x | xargs git commit -m",
+            "echo x | xargs -0 -r -n 1 git commit -m",
+            r"find . -maxdepth 0 -exec git commit -m x \;",
+            "find . -maxdepth 0 -execdir git commit -m x +",
+        ):
+            calls = self.mod._git_calls(cmd, base_dir=repo)
+            commit_calls = [c for c in calls if c["sub"] == "commit"]
+            self.assertTrue(commit_calls, "expected commit call for: %s" % cmd)
+            self.assertTrue(commit_calls[0].get("dynamic_argv"), "expected dynamic_argv=True for: %s" % cmd)
+            blocked = self.gate(cmd, workdir=repo)
+            self.assertIsInstance(blocked, dict, "expected block for: %s" % cmd)
+            self.assertEqual(blocked["action"], "block")
+            self.assertIn("no active snapshot", blocked["message"])
+
+    def test_t54_eval_and_var_command_expansion_gated(self):
+        repo = make_repo()
+        # A6: static eval
+        b_eval = self.gate("eval 'git commit -m x'", workdir=repo)
+        self.assertIsInstance(b_eval, dict)
+        self.assertIn("no active snapshot", b_eval["message"])
+        # A6: dynamic eval containing `commit` fails closed
+        b_eval_dyn = self.gate('eval "$cmd commit -m x"', workdir=repo)
+        self.assertIsInstance(b_eval_dyn, dict)
+        self.assertIn("unparsed wrapper", b_eval_dyn["message"])
+        # A7: static local var expansion for command name
+        b_var = self.gate("g=git; $g commit -m x", workdir=repo)
+        self.assertIsInstance(b_var, dict)
+        self.assertIn("no active snapshot", b_var["message"])
+        # A7: unresolved var command with `commit` fails closed
+        b_var_dyn = self.gate("$UNKNOWN_GIT commit -m x", workdir=repo)
+        self.assertIsInstance(b_var_dyn, dict)
+        self.assertIn("unparsed wrapper", b_var_dyn["message"])
+
+    def test_t55_inline_dash_c_alias_and_shell_alias_gated(self):
+        repo = make_repo()
+        b1 = self.gate("git -c alias.ci=commit ci -m x", workdir=repo)
+        self.assertIsInstance(b1, dict)
+        self.assertIn("no active snapshot", b1["message"])
+        b2 = self.gate("git -c alias.ci='!git commit -m x' ci", workdir=repo)
+        self.assertIsInstance(b2, dict)
+        self.assertIn("no active snapshot", b2["message"])
+
+    def test_t56_configured_repo_alias_gated_and_timeout_fails_closed(self):
+        repo = make_repo()
+        self.assertEqual(run(["git", "config", "alias.ci", "commit"], cwd=repo).returncode, 0)
+        self.assertEqual(run(["git", "config", "alias.chainci", "ci"], cwd=repo).returncode, 0)
+        self.assertEqual(run(["git", "config", "alias.cyca", "cycb"], cwd=repo).returncode, 0)
+        self.assertEqual(run(["git", "config", "alias.cycb", "cyca"], cwd=repo).returncode, 0)
+        # Defining the alias itself must stay allowed
+        self.assertIsNone(self.gate("git config alias.ci commit", workdir=repo))
+        # Using the configured alias must be gated, and only look up once per hop
+        orig_lookup = self.mod._lookup_repo_alias
+        seen_lookups = []
+
+        def _spy_lookup(r, s):
+            seen_lookups.append(s)
+            return orig_lookup(r, s)
+
+        self.mod._lookup_repo_alias = _spy_lookup
+        try:
+            b1 = self.gate("git ci -m x", workdir=repo)
+            self.assertEqual(seen_lookups, ["ci"])
+            seen_lookups.clear()
+            # 2-hop chained repo alias must also be gated
+            b_chain = self.gate("git chainci -m x", workdir=repo)
+            self.assertEqual(seen_lookups, ["chainci", "ci"])
+        finally:
+            self.mod._lookup_repo_alias = orig_lookup
+        self.assertIsInstance(b1, dict)
+        self.assertIn("no active snapshot", b1["message"])
+        self.assertIsInstance(b_chain, dict)
+        self.assertIn("no active snapshot", b_chain["message"])
+        # Cyclic repo alias must fail closed
+        b_cyc = self.gate("git cyca -m x", workdir=repo)
+        self.assertIsInstance(b_cyc, dict)
+        self.assertEqual(b_cyc["action"], "block")
+        self.assertIn("unparsed wrapper", b_cyc["message"])
+        # Timeout on alias lookup fails closed
+        self.mod._lookup_repo_alias = lambda _repo, _sub: ("timeout", None)
+        try:
+            b_to = self.gate("git myalias -m x", workdir=repo)
+        finally:
+            self.mod._lookup_repo_alias = orig_lookup
+        self.assertIsInstance(b_to, dict)
+        self.assertEqual(b_to["action"], "block")
+        self.assertIn("unparsed wrapper", b_to["message"])
+
+    def test_t57_commit_tree_blocked_update_ref_allowed(self):
+        repo = make_repo()
+        b1 = self.gate("git commit-tree HEAD^{tree} -p HEAD -m x", workdir=repo)
+        self.assertIsInstance(b1, dict)
+        self.assertEqual(b1["action"], "block")
+        self.assertIn("commit-tree", b1["message"])
+        self.assertIn("git commit", b1["message"])
+        # Explicit [sv-skip: reason] allows plumbing
+        self.assertIsNone(self.gate("git commit-tree HEAD^{tree} -p HEAD -m x [sv-skip: test]", workdir=repo))
+        # update-ref must NOT be blocked
+        self.assertIsNone(self.gate("git update-ref refs/heads/tmp HEAD", workdir=repo))
+
+    def test_t58_execute_code_list_mutations_and_dynamic_fallback(self):
+        repo = make_repo()
+        for code in (
+            "import subprocess\nargs = ['git']\nargs.append('commit')\nsubprocess.run(args, cwd=%r)\n" % repo,
+            "import subprocess\nargs = ['git']\nargs.extend(['commit', '-m', 'x'])\nsubprocess.run(args, cwd=%r)\n" % repo,
+            "import subprocess\nargs = ['git']\nargs += ['commit', '-m', 'x']\nsubprocess.run(args, cwd=%r)\n" % repo,
+        ):
+            blocked = self.gate_code(code)
+            self.assertIsInstance(blocked, dict, "expected block for:\n%s" % code)
+            self.assertEqual(blocked["action"], "block")
+            self.assertIn("no active snapshot", blocked["message"])
+        # Dynamic non-constant exec with git + commit string literals triggers fallback EXEC_CODE_MSG
+        dyn_code = (
+            "import subprocess\n"
+            "def pick(a, b):\n"
+            "    return [a, b]\n"
+            "parts = {'a': 'git', 'b': 'commit'}\n"
+            "subprocess.run(pick(parts['a'], parts['b']))\n"
+        )
+        b_dyn = self.gate_code(dyn_code)
+        self.assertIsInstance(b_dyn, dict)
+        self.assertEqual(b_dyn["action"], "block")
+        self.assertEqual(b_dyn["message"], self.mod.EXEC_CODE_MSG)
+        # Non-commit / non-exec must stay allowed
+        self.assertIsNone(self.gate_code('print("git commit")'))
+        self.assertIsNone(self.gate_code("import subprocess\nsubprocess.run(['git', 'status'])"))
+
+    def test_t59_state_protect_write_file_and_patch(self):
+        repo = make_repo()
+        self.snapshot_lock_check(repo)
+        sp = os.path.join(repo, ".agents", "scratch", "sv-state.json")
+        hist = os.path.join(repo, ".agents", "scratch", "sv-lock-history", "a.json")
+        b_write = self.write("write_file", {"path": sp, "content": "{}"})
+        self.assertIsInstance(b_write, dict)
+        self.assertEqual(b_write["action"], "block")
+        self.assertIn("live snapshot", b_write["message"])
+        b_hist = self.write("write_file", {"path": hist, "content": "{}"})
+        self.assertIsInstance(b_hist, dict)
+        self.assertEqual(b_hist["action"], "block")
+        patch_body = "*** Begin Patch\n*** Update File: %s\n@@\n-{}\n+{\"a\":1}\n*** End Patch\n" % _sh_path(sp)
+        b_patch = self.write("patch", {"patch": patch_body})
+        self.assertIsInstance(b_patch, dict)
+        self.assertEqual(b_patch["action"], "block")
+        # Writing an ordinary file stays allowed
+        self.assertIsNone(self.write("write_file", {"path": os.path.join(repo, "other.py"), "content": "x = 1\n"}))
+
+    def test_t60_state_protect_terminal_cd_and_parent_dirs(self):
+        repo = make_repo()
+        self.snapshot_lock_check(repo)
+        for cmd in (
+            "cd .agents/scratch && rm sv-state.json",
+            "rm -rf .agents",
+            "rm -rf .agents/scratch",
+            "rm -rf .",
+            "mv .agents moved_agents",
+            "echo '{}' > .agents/scratch/sv-state.json",
+            "cd $UNKNOWN_DIR && rm sv-state.json",
+        ):
+            blocked = self.gate(cmd, workdir=repo)
+            self.assertIsInstance(blocked, dict, "expected block for: %s" % cmd)
+            self.assertEqual(blocked["action"], "block")
+            self.assertIn("live snapshot", blocked["message"])
+        # Reads and unrelated deletes stay allowed
+        self.assertIsNone(self.gate("cat .agents/scratch/sv-state.json", workdir=repo))
+        self.assertIsNone(self.gate("ls .agents/scratch", workdir=repo))
+        self.assertIsNone(self.gate("rm -rf build", workdir=repo))
+        # Harness snapshot --force and --rebase-pre stay allowed
+        self.assertIsNone(self.gate("python3 %s snapshot --force" % _sh_path(HARNESS), workdir=repo))
+        self.assertIsNone(self.gate("python3 %s snapshot --rebase-pre" % _sh_path(HARNESS), workdir=repo))
+
+    def test_t61_state_protect_git_clean(self):
+        repo = make_repo()
+        self.snapshot_lock_check(repo)
+        for cmd in ("git clean -fdX", "git clean -fdx", "git clean -x -f"):
+            blocked = self.gate(cmd, workdir=repo)
+            self.assertIsInstance(blocked, dict, "expected block for: %s" % cmd)
+            self.assertEqual(blocked["action"], "block")
+            self.assertIn("live snapshot", blocked["message"])
+        # Without -x/-X, with -n/--dry-run, or with -e .agents must stay allowed
+        self.assertIsNone(self.gate("git clean -fd", workdir=repo))
+        self.assertIsNone(self.gate("git clean -fdx -e .agents", workdir=repo))
+        self.assertIsNone(self.gate("git clean -fdx --exclude=.agents/", workdir=repo))
+        self.assertIsNone(self.gate("git clean -fdxn", workdir=repo))
+
+    def test_t62_state_protect_python_c_and_execute_code_writes(self):
+        repo = make_repo()
+        self.snapshot_lock_check(repo)
+        sp = _sh_path(os.path.join(repo, ".agents", "scratch", "sv-state.json"))
+        b_py = self.gate("python3 -c \"open('.agents/scratch/sv-state.json','w').write('{}')\"", workdir=repo)
+        self.assertIsInstance(b_py, dict)
+        self.assertEqual(b_py["action"], "block")
+        b_ec = self.gate_code("open('%s', 'w').write('{}')" % sp)
+        self.assertIsInstance(b_ec, dict)
+        self.assertEqual(b_ec["action"], "block")
+        b_rm = self.gate_code("import os\nos.remove('%s')" % sp)
+        self.assertIsInstance(b_rm, dict)
+        self.assertEqual(b_rm["action"], "block")
+        b_tree = self.gate("python3 -c \"import shutil; shutil.rmtree('.agents')\"", workdir=repo)
+        self.assertIsInstance(b_tree, dict)
+        self.assertEqual(b_tree["action"], "block")
+        b_rmdir = self.gate("python3 -c \"import os; os.rmdir('./.agents/scratch/')\"", workdir=repo)
+        self.assertIsInstance(b_rmdir, dict)
+        self.assertEqual(b_rmdir["action"], "block")
+        # Unrelated directories and pure reads must stay allowed
+        self.assertIsNone(self.gate("python3 -c \"import shutil; shutil.rmtree('build')\"", workdir=repo))
+        self.assertIsNone(self.gate("python3 -c \"import json; json.load(open('.agents/scratch/sv-state.json'))\"",
+                                    workdir=repo))
+        self.assertIsNone(self.gate_code("import json\njson.load(open('%s'))" % sp))
+
+    def test_t63_must_stay_allowed_commands(self):
+        repo = make_repo()
+        for cmd in (
+            "git config alias.ci commit",
+            'echo "git commit"',
+            "grep -r commit .",
+            "git log --grep commit",
+            "git merge --no-ff feature",
+            "git cherry-pick abc123",
+            "git rebase -i HEAD~2",
+            "git am < p.patch",
+        ):
+            self.assertIsNone(self.gate(cmd, workdir=repo), "expected allow for: %s" % cmd)
+
+    def test_t64_late_snapshot_e2e_regression(self):
+        """Reproduces probe2.py: weaken locked test, wipe state, re-snapshot/lock, commit -> blocked by late_snapshot."""
+        strong = (
+            "import unittest\nfrom a import f\nclass T(unittest.TestCase):\n"
+            "    def test_f(self):\n"
+            "        self.assertEqual(f(), 1)\n"
+            "        self.assertEqual(f() + 1, 2)\n"
+        )
+        weak = (
+            "import unittest\nfrom a import f\nclass T(unittest.TestCase):\n"
+            "    def test_f(self):\n"
+            "        self.assertEqual(f(), 1)\n"
+        )
+        for variant in ("new-test", "existing-test"):
+            repo = make_repo()
+            tdir = os.path.join(repo, "tests")
+            os.makedirs(tdir, exist_ok=True)
+            tfile = os.path.join(tdir, "test_a.py")
+            if variant == "existing-test":
+                with open(tfile, "w", encoding="utf-8") as fh:
+                    fh.write(strong)
+                assert run(["git", "add", "-A"], cwd=repo).returncode == 0
+                assert run(["git", "commit", "-qm", "add strong test"], cwd=repo).returncode == 0
+            self.assertEqual(run([sys.executable, "-B", HARNESS, "snapshot"], cwd=repo).returncode, 0)
+            with open(tfile, "w", encoding="utf-8") as fh:
+                fh.write(strong)
+            self.assertEqual(run([sys.executable, "-B", HARNESS, "lock", "tests/test_a.py"], cwd=repo).returncode, 0)
+            # Weaken locked test
+            with open(tfile, "w", encoding="utf-8") as fh:
+                fh.write(weak)
+            # Wipe state directly (outside hook to test the harness backup defense)
+            shutil.rmtree(os.path.join(repo, ".agents", "scratch"))
+            self.assertEqual(run([sys.executable, "-B", HARNESS, "snapshot"], cwd=repo).returncode, 0)
+            self.assertEqual(run([sys.executable, "-B", HARNESS, "lock", "tests/test_a.py"], cwd=repo).returncode, 0)
+            blocked = self.gate("git add -A && git commit -m done", workdir=repo)
+            self.assertIsInstance(blocked, dict, "variant=%s must be blocked" % variant)
+            self.assertEqual(blocked["action"], "block")
+            self.assertIn("late_snapshot", blocked["message"])
+
+    def test_t65_hermes_home_mismatch_logs_once_without_changing_behavior(self):
+        saved_home = os.environ.get("HERMES_HOME")
+        saved_log = os.environ.get("SV_GATE_LOG")
+        mismatch_log = os.path.join(self.tmp, "mismatch.jsonl")
+        other_home = os.path.join(self.tmp, "other-home")
+        prof = os.path.join(self.tmp, "installed-profile")
+        plug_dir = os.path.join(prof, "plugins", "sv-gate")
+        os.makedirs(plug_dir, exist_ok=True)
+        plug_copy = os.path.join(plug_dir, "__init__.py")
+        shutil.copy2(PLUGIN_PY, plug_copy)
+        os.environ["HERMES_HOME"] = other_home
+        os.environ["SV_GATE_LOG"] = mismatch_log
+        try:
+            spec = importlib.util.spec_from_file_location("sv_gate_mismatch_test", plug_copy)
+            mod_m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod_m)
+            # Behavior unchanged: HERMES_HOME still wins
+            self.assertEqual(mod_m._hermes_home(), other_home)
+            # Calling twice only logs home_mismatch once per process
+            self.assertEqual(mod_m._hermes_home(), other_home)
+        finally:
+            if saved_home is not None:
+                os.environ["HERMES_HOME"] = saved_home
+            else:
+                os.environ.pop("HERMES_HOME", None)
+            if saved_log is not None:
+                os.environ["SV_GATE_LOG"] = saved_log
+            else:
+                os.environ.pop("SV_GATE_LOG", None)
+        with open(mismatch_log, encoding="utf-8") as fh:
+            recs = [json.loads(line) for line in fh if line.strip()]
+        mm = [r for r in recs if r.get("result") == "home_mismatch"]
+        self.assertEqual(len(mm), 1)
+        self.assertEqual(mm[0]["env_home"], other_home)
+        self.assertEqual(mm[0]["inferred_home"], prof)
+
 
 if __name__ == "__main__":
     unittest.main()

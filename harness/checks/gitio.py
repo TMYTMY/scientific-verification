@@ -66,15 +66,22 @@ def read_bytes(repo, rel):
 def file_sha(repo, rel):
     path = os.path.join(repo, *rel.split("/"))
     try:
-        size = os.path.getsize(path)
-        h = hashlib.sha1(b"blob %d\0" % size)
-        with open(path, "rb") as f:
-            while True:
-                chunk = f.read(65536)
-                if not chunk:
-                    break
-                h.update(chunk)
-        return h.hexdigest()
+        for attempt in range(3):
+            with open(path, "rb") as f:
+                size = os.fstat(f.fileno()).st_size
+                h = hashlib.sha1(b"blob %d\0" % size)
+                total = 0
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    h.update(chunk)
+                if total == size:
+                    return h.hexdigest()
+                if attempt == 2:
+                    f.seek(0)
+                    return blob_sha(f.read())
     except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
         return None
 
