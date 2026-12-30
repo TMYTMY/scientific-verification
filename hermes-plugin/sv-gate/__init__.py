@@ -2166,8 +2166,18 @@ def _gate_terminal(command: str, args: dict, session_id: str, via=None, calls=No
             })
             continue
 
-        # One snapshot covers exactly one commit: check the state before spending a harness run.
         status, state = _read_state(repo)
+        allowed = os.environ.get('SV_LOCAL_TASK_REPOS', '').split(os.pathsep)
+        if repo in allowed and os.path.isfile(_git_path(repo, 'sv-task.json')):
+            argv = call.get('argv') or []
+            simple = len(calls) == 1 and call['sub'] == 'commit' and not call.get('dynamic_argv') and len(argv) == 2 and argv[0] == '-m'
+            if simple and status != 'invalid' and not (state or {}).get('lock'):
+                result = subprocess.run([sys.executable, '-B', _harness_path(), 'checkpoint'], cwd=repo,
+                                        capture_output=True, timeout=CHECK_TIMEOUT, env=_subprocess_env())
+                if result.returncode == 0:
+                    _append_jsonl(_log_path(), dict(ts=_now_iso(), session_id=session_id, repo=repo, result='local-checkpoint'))
+                    continue
+            return {'action': 'block', 'message': 'Task checkpoint refused: check scope, risk, LOCK and staging; no release authorized.'}
         if status == "missing":
             _append_jsonl(_log_path(), {
                 "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,

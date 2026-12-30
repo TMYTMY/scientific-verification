@@ -355,6 +355,8 @@ def main(argv=None):
     ap.add_argument("--repo", default=".", help="project directory (default: current directory)")
     ap.add_argument("--version", action="version", version=VERSION)
     sub = ap.add_subparsers(dest="cmd")
+    from task import register
+    register(sub)
     p = sub.add_parser("snapshot", help="record BASE / PRE_STATUS / PRE_HASHES before any work")
     p.add_argument("--json", action="store_true")
     p.add_argument("--tier3", action="store_true", help="record pure Tier 3 (no LOCK required) in snapshot state")
@@ -384,6 +386,8 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     p.add_argument("--meta", action="store_true", help="also mutate the harness itself and require selftest to fail")
     args = ap.parse_args(argv)
+    if hasattr(args, "task_handler"):
+        return args.task_handler(args)
     if args.cmd == "snapshot":
         return cmd_snapshot(args)
     if args.cmd == "lock":
