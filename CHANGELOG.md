@@ -2,6 +2,15 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
+## v4.0.0
+
+Release requirements: `selftest`: 96/96, 0/41, 139/139 scenarios; `selftest --meta`: 65/65.
+
+- Verify the full task across local checkpoints. Keep Strict pre-change controls for high-risk work.
+- Add offline CSV contracts, SQL warnings, Airflow AST checks and opt-in browser checks.
+- Report optional skips without treating them as successful checks. Missing requested evidence still blocks delivery.
+- Resolve optional runtimes from the environment. DagBag only validates synthetic controls, not project imports.
+
 ## v3.13.1
 
 ### Fixed — sv-gate wrapper/alias/indirect bypasses, state protection, and harness robustness

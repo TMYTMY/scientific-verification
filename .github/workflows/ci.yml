@@ -34,6 +34,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
+      - name: Portable task verification
+        run: python -B -m unittest discover -s harness
       - name: Token weight budget
         run: python -B harness/weight.py
       - name: Harness selftest

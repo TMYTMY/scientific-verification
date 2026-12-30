@@ -1,7 +1,7 @@
 ---
 name: scientific-verification
 description: "Use when verifying code or data before delivery."
-version: 3.13.1
+version: 4.0.0
 author: "TMYTMY"
 license: MIT
 platforms: [linux, macos, windows]
@@ -11,7 +11,7 @@ metadata:
     category: productivity
 ---
 
-# Scientific Verification Gate v3.13.1 — task preview
+# Scientific Verification Gate v4.0.0 — task verification
 
 Run `python <skill>/harness/run.py` from the project. Append the commands below. Pick by consequence, not file size.
 

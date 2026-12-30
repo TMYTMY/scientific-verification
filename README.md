@@ -5,6 +5,10 @@ determinism** — instead of "eyeball review" and "should be fine".
 
 An agent skill (Hermes / Claude Code / Codex / Cursor compatible): a delivery gate for coding and data work.
 
+## Version 4: task verification
+
+Use [the task workflow](references/task.md) for low-risk local changes. Use [Strict](references/strict.md) before high-risk work. The original snapshot, lock and check interface below remains available; it is not the Standard task workflow. Task cards separate optional omissions from unresolved evidence. A passing card covers only the checks run.
+
 ## The four pillars
 
 1. **Falsify first** — assume the deliverable is wrong: prove the test or control fails before fixing (or lock a passing equivalence baseline before refactoring and prove mutation sensitivity after green), then lock acceptance by content hash

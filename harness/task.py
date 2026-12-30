@@ -61,6 +61,24 @@ def inspect_tree(root, state):
     return paths, digest.hexdigest(), risk
 
 
+def optional_skip(domain, row, cfg):
+    name, detail = row['name'], row['detail']
+    if domain == 'data':
+        return detail in ('no sql paths supplied', 'no table declares schema', 'not configured')
+    if domain == 'airflow':
+        return (name == 'dagbag' and detail.startswith('DagBag validation not enabled') or
+                name == 'dag_cycle' and detail.startswith('no task dependency edges') or
+                name == 'idempotency' and detail.startswith('no write/load evidence'))
+    if domain == 'web':
+        requested = any(cfg.get(k) for k in ('interactions', 'api_fixtures', 'fixtures', 'playwright_required'))
+        pw = cfg.get('playwright')
+        requested = requested or isinstance(pw, dict) and pw.get('required')
+        if name == 'browser_checks':
+            return not requested and detail.startswith('Playwright checks disabled')
+        return detail in ('no interactions configured', 'no API fixtures configured', 'blank check disabled by config', 'overflow check disabled by config', 'console check disabled by config')
+    return False
+
+
 def checks(root, paths, config, command):
     results = []
     def record(name, status, detail):
@@ -96,6 +114,14 @@ def checks(root, paths, config, command):
                 if row['status'] not in ('pass', 'warn', 'skip', 'fail'):
                     raise ValueError('unknown check status')
                 record(domain + ': ' + row['name'], row['status'], row['detail'])
+                if row['status'] == 'skip' and optional_skip(domain, row, config.get(domain, {})):
+                    results[-1]['optional'] = True
+            if domain == 'data':
+                tables = config.get('data', {}).get('tables', {})
+                covered = {str(Path(t['path'])) for t in tables.values()} if isinstance(tables, dict) and all(isinstance(t, dict) and isinstance(t.get('path'), str) for t in tables.values()) else set()
+                missing = [p for p in files if p.lower().endswith('.csv') and p not in covered]
+                if missing or not any(x['status'] != 'skip' for x in rows):
+                    record('data scope', 'skip', 'no applicable contract: ' + ', '.join(missing))
     if command:
         result = subprocess.run(command, cwd=root, timeout=180, stdout=sys.stderr)
         record('test', 'fail' if result.returncode else 'pass', 'exit ' + str(result.returncode))
@@ -163,7 +189,7 @@ def run(args):
         hits = scan[kind]['hits']
         if hits:
             results.append(dict(name='scan_' + kind, status='warn', detail=hits))
-    statuses = {x['status'] for x in results}
+    statuses = {x['status'] for x in results if not x.get('optional')}
     verdict = 'incomplete'
     if 'fail' in statuses:
         verdict = 'fail'
