@@ -2,6 +2,15 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
+## v5.0.1
+
+Release requirements: `selftest`: 96/96, 0/41, 139/139 scenarios; `selftest --meta`: 65/65.
+
+### Fixed — mandatory non-Strict minimum bar and multi-commit `scan --base`
+
+- **`SKILL.md` minimum bar (MUST)**: explicitly forbids reporting done from `scan` alone; every non-Strict delivery must pass at least 1 real behavioral check plus `scan` on code edits, and logic/calculation bugfixes or refactors must cross-check via 1 independent path.
+- **`run.py scan --base <rev>`**: adds multi-commit branch auditing (resolves `merge-base <rev> HEAD` when `HEAD` exists so diverged base branches do not cause reverse-diff false alarms), catching assertions deleted or high-risk files modified in earlier commits on the branch; exits `2` on invalid revisions.
+
 ## v5.0.0
 
 Release requirements: `selftest`: 96/96, 0/41, 139/139 scenarios; `selftest --meta`: 65/65.

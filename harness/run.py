@@ -387,7 +387,17 @@ def cmd_scan(args):
         if commit_set is None:
             return code
     cur_head = gitio.head(root)
-    base = cur_head if cur_head else None
+    if args.base:
+        r = gitio.git(root, "rev-parse", "--verify", "-q", args.base + "^{commit}", ok=(0, 1))
+        if r.returncode != 0:
+            return _die("scan --base %s does not resolve to a commit" % args.base)
+        base = r.stdout.decode("utf-8").strip()
+        if cur_head:
+            mb = gitio.git(root, "merge-base", base, cur_head, ok=(0, 1))
+            if mb.returncode == 0 and mb.stdout.decode("utf-8").strip():
+                base = mb.stdout.decode("utf-8").strip()
+    else:
+        base = cur_head if cur_head else None
     try:
         res = scanners.scan(root, base, pre_hashes={}, include_docs=args.include_docs,
                             exclude=args.exclude, commit_set=commit_set, cur_head=cur_head)
@@ -418,7 +428,7 @@ def cmd_scan(args):
     else:
         verdict = "pass"
     report = dict(
-        harness=VERSION, repo=root, verdict=verdict,
+        harness=VERSION, repo=root, base=base or "N/A", verdict=verdict,
         escalate_paths=escalate_paths, template_touched=template_touched,
         checks=dict(
             scan_added=dict(status="fail" if added_hits else "pass", hits=added_hits,
@@ -443,7 +453,8 @@ def cmd_scan(args):
             for h in removed_hits[:8]:
                 print("FAIL scan_removed %s:%d %s" % (h["from_path"], h["old_line"], h["text"]))
         else:
-            print("PASS scan (%d file(s), 0 hits) in %.0f ms" % (len(scope), report["ms"]))
+            print("PASS scan (%d file(s), 0 hits, base=%s) in %.0f ms" % (
+                len(scope), (base or "N/A")[:12], report["ms"]))
     return 0 if verdict == "pass" else 1
 
 
@@ -484,6 +495,7 @@ def main(argv=None):
                    help="skip paths matching GLOB (reported in the output; every exclusion needs a reason)")
     p = sub.add_parser("scan", help="stateless anti-cheat scan + high-risk path escalation check")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--base", help="compare against this revision instead of HEAD (e.g. main for multi-commit branch audit)")
     p.add_argument("--commit-set", metavar="FILE", help="JSON commit-set file (for sv-gate fast_repos)")
     p.add_argument("--include-docs", action="store_true")
     p.add_argument("--exclude", action="append", default=[], metavar="GLOB")

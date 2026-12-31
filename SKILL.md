@@ -1,7 +1,7 @@
 ---
 name: scientific-verification
 description: "Use when verifying code, web apps, SQL/Tableau reconciliations, or Airflow DAGs before delivery."
-version: 5.0.0
+version: 5.0.1
 author: "TMYTMY"
 license: MIT
 platforms: [linux, macos, windows]
@@ -11,7 +11,7 @@ metadata:
     category: productivity
 ---
 
-# Scientific Verification Gate v5.0.0
+# Scientific Verification Gate v5.0.1
 
 Run `python <skill>/harness/run.py` from the project. Pick the lightest check that proves reality; escalate only for high-risk work.
 
@@ -31,8 +31,12 @@ If `.agents/lessons.md` exists, read it first (<=15 active rules).
 | **Next.js / dev server** | `web --url http://127.0.0.1:3000 --routes / /market --browser --reload` | [web.md](references/web.md) |
 | **Static HTML+JS** | `web . --browser` | [web.md](references/web.md) |
 | **Airflow DAG** | `dag dags/foo.py` (<100ms AST check; real import tests live in pytest) | [dag.md](references/dag.md) |
-| **Anti-cheat / fast commit** | `scan` (checks escape hatches, removed asserts, high-risk paths) | [strict.md](references/strict.md) |
+| **Anti-cheat diff scan** | `scan [--base main]` (anti-cheat only — never counts as functional verification; use `--base main` before PR) | [strict.md](references/strict.md) |
 | **Escaped bug loop** | `learn --escaped --domain web --blindspot <tag> --guard <test> --lesson "<rule>"` | [learn.md](references/learn.md) |
+
+## Minimum bar (non-Strict — MUST)
+- **Never** report done from `scan` alone: every delivery **MUST** pass at least 1 real behavioral check (`web --browser`, `data --compare`, inline SQL sanity columns, or project tests/build) plus `scan` on code edits.
+- For logic/calculation bugfixes or refactors, **MUST** cross-check via 1 independent path (real browser/DB/FS state, brute-force oracle, or before/after diff on the same input — not mocked unit tests alone).
 
 ## High-risk work → Strict
 Money, auth, DB migrations, prod deploy, CI workflows, external/financial reports, core algorithms, or uncertain blast radius: follow [Strict](references/strict.md) (`snapshot → Gate 0A Red → lock → implement → Gate 1/2 → Gate 0B mutation → check`).
