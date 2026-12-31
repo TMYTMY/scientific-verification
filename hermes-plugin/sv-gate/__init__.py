@@ -1513,6 +1513,10 @@ def _skip_reason(command: str):
     return match.group(1).strip()
 
 
+def _norm_repo(path: str) -> str:
+    return os.path.normcase(os.path.realpath(os.path.abspath(os.path.expanduser(path.strip()))))
+
+
 def _exempt_repos() -> set:
     try:
         with open(_config_path(), encoding="utf-8") as fh:
@@ -1525,11 +1529,31 @@ def _exempt_repos() -> set:
     repos = raw.get("exempt_repos") if isinstance(raw, dict) else None
     if not isinstance(repos, list):
         return set()
+    return {_norm_repo(item) for item in repos if isinstance(item, str) and item.strip()}
+
+
+def _fast_repos() -> set:
+    """Repos opted into stateless `run.py scan` on commit (no auto-snapshot, Strict on high-risk or LOCK)."""
     out = set()
-    for item in repos:
-        if isinstance(item, str) and item.strip():
-            out.add(os.path.realpath(os.path.abspath(os.path.expanduser(item.strip()))))
+    try:
+        with open(_config_path(), encoding="utf-8") as fh:
+            raw = json.load(fh)
+        repos = raw.get("fast_repos") if isinstance(raw, dict) else None
+        if isinstance(repos, list):
+            for item in repos:
+                if isinstance(item, str) and item.strip():
+                    out.add(_norm_repo(item))
+    except FileNotFoundError:
+        pass
+    except Exception as exc:  # noqa: BLE001 - broken config must not silently widen fast mode
+        logger.warning("sv-gate: cannot read %s (%s) — ignoring fast_repos", _config_path(), exc)
+    env_val = os.environ.get("SV_FAST_REPOS", "")
+    if env_val.strip():
+        for item in env_val.split(os.pathsep):
+            if item.strip():
+                out.add(_norm_repo(item))
     return out
+
 
 
 # ----------------------------------------------------------------------------- snapshot state
@@ -1999,6 +2023,8 @@ def _repo_for_path(path: str, args: dict):
 
 def _auto_snapshot(repo: str, session_id: str, tool_name: str, deadline=None, trigger: str = "") -> None:
     """Take a fresh snapshot before the first write; never blocks, never raises, never archives on timeout."""
+    if _norm_repo(repo) in _fast_repos():
+        return
     started = time.monotonic()
     if deadline is None:
         deadline = started + AUTO_SNAPSHOT_BUDGET
@@ -2159,7 +2185,7 @@ def _gate_terminal(command: str, args: dict, session_id: str, via=None, calls=No
                 "result": "blocked", "reason": "chained mutation before commit", "via": source,
             })
             return {"action": "block", "message": prep_prefix + CHAINED_MUTATION_MSG}
-        if repo in _exempt_repos():
+        if _norm_repo(repo) in _exempt_repos():
             _append_jsonl(_log_path(), {
                 "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
                 "result": "exempt", "via": source,
@@ -2167,17 +2193,72 @@ def _gate_terminal(command: str, args: dict, session_id: str, via=None, calls=No
             continue
 
         status, state = _read_state(repo)
-        allowed = os.environ.get('SV_LOCAL_TASK_REPOS', '').split(os.pathsep)
-        if repo in allowed and os.path.isfile(_git_path(repo, 'sv-task.json')):
-            argv = call.get('argv') or []
-            simple = len(calls) == 1 and call['sub'] == 'commit' and not call.get('dynamic_argv') and len(argv) == 2 and argv[0] == '-m'
-            if simple and status != 'invalid' and not (state or {}).get('lock'):
-                result = subprocess.run([sys.executable, '-B', _harness_path(), 'checkpoint'], cwd=repo,
-                                        capture_output=True, timeout=CHECK_TIMEOUT, env=_subprocess_env())
-                if result.returncode == 0:
-                    _append_jsonl(_log_path(), dict(ts=_now_iso(), session_id=session_id, repo=repo, result='local-checkpoint'))
+        if _norm_repo(repo) in _fast_repos():
+            if status == "invalid":
+                _append_jsonl(_log_path(), {
+                    "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
+                    "result": "blocked", "reason": "unreadable state file", "via": source,
+                })
+                return {"action": "block", "message": prep_prefix + _unreadable_msg(repo)}
+            if not (status == "ok" and (state or {}).get("lock")):
+                fast_head = _current_head(repo)
+                if fast_head is None:
+                    _append_jsonl(_log_path(), {
+                        "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
+                        "result": "blocked", "reason": "cannot determine HEAD", "via": source,
+                    })
+                    return {"action": "block", "message": prep_prefix + (
+                        "sv-gate: BLOCKED — cannot determine HEAD for %s (fail closed)." % repo)}
+                tmp_fast = None
+                t_fast = time.monotonic()
+                try:
+                    commit_set, tmp_fast = _commit_set_file(repo, calls, idx, args, current_head=fast_head)
+                    cmd = [sys.executable, "-B", _harness_path(), "--repo", repo, "scan", "--json"]
+                    if commit_set:
+                        cmd.extend(["--commit-set", commit_set])
+                    proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True,
+                                          timeout=CHECK_TIMEOUT, env=_subprocess_env())
+                    elapsed = time.monotonic() - t_fast
+                except subprocess.TimeoutExpired:
+                    _append_jsonl(_log_path(), {
+                        "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
+                        "result": "blocked", "reason": "fast scan timeout", "via": source,
+                    })
+                    return {"action": "block", "message": prep_prefix + (
+                        "sv-gate: BLOCKED — fast scan timed out after %ss in %s." % (CHECK_TIMEOUT, repo))}
+                finally:
+                    if tmp_fast:
+                        shutil.rmtree(tmp_fast, ignore_errors=True)
+                report = _json_report(proc.stdout)
+                if proc.returncode == 0 and isinstance(report, dict) and report.get("verdict") == "pass":
+                    _append_jsonl(_log_path(), {
+                        "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
+                        "result": "fast-pass", "via": source, "ms": int(elapsed * 1000),
+                    })
                     continue
-            return {'action': 'block', 'message': 'Task checkpoint refused: check scope, risk, LOCK and staging; no release authorized.'}
+                if isinstance(report, dict) and report.get("verdict") == "escalate":
+                    targets = list(report.get("escalate_paths") or []) + list(report.get("template_touched") or [])
+                    _append_jsonl(_log_path(), {
+                        "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
+                        "result": "fast-escalated", "via": source, "ms": int(elapsed * 1000),
+                        "paths": targets[:20],
+                    })
+                    return {"action": "block", "message": prep_prefix + (
+                        "sv-gate: ESCALATED to Strict — high-risk path(s): %s\n"
+                        "Next: run Strict gates (`run.py snapshot` -> write acceptance -> `run.py lock <files>` -> `run.py check`) "
+                        "then commit in a separate call. Or add [sv-skip: <reason>]." % ", ".join(targets[:8])
+                    )}
+                lines = _fail_lines(report) if isinstance(report, dict) else _raw_lines(proc.stdout, proc.stderr)
+                _append_jsonl(_log_path(), {
+                    "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,
+                    "result": "fast-blocked", "via": source, "exit": proc.returncode,
+                    "ms": int(elapsed * 1000), "failed": lines[:20],
+                })
+                return {"action": "block", "message": prep_prefix + (
+                    "sv-gate: fast scan BLOCKED in %s:\n%s\n"
+                    "Fix the issue (no escape hatches or deleted tests) and retry, or add [sv-skip: <reason>]."
+                    % (repo, "\n".join("  - " + ln for ln in lines[:10]))
+                )}
         if status == "missing":
             _append_jsonl(_log_path(), {
                 "ts": _now_iso(), "session_id": session_id, "repo": repo, "command": command,

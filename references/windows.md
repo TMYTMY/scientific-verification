@@ -1,6 +1,6 @@
 # Windows / PowerShell 5.1 shell rules (references/windows.md)
 
-Load when a replay or verification command runs on Windows / PowerShell 5.1 (cross-platform shell law, [SKILL.md](../SKILL.md) Gate 3).
+Load when a replay or verification command runs on Windows / PowerShell 5.1 (cross-platform shell law, [SKILL.md](./strict.md) Gate 3).
 
 - **One copy-pasteable command**: a single command that exits `0` on PASS; no interactive prompts.
 - **No `&&`**: absent in PowerShell 5.1 (use `;` only where failure propagation is not relied on; prefer one command).

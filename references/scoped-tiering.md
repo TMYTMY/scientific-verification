@@ -1,6 +1,6 @@
 # Path-scoped tiering detail (references/scoped-tiering.md)
 
-Applies when `.agents/verification-templates/tier1-scope.md` is approved (shared rule: [SKILL.md](../SKILL.md) Step 2). Scoped tiering puts Tier 1 cost only on files that can cause Tier 1 damage. The walk is a text-search heuristic, not a call graph, so unresolved cases escalate to Tier 1.
+Applies when `.agents/verification-templates/tier1-scope.md` is approved (shared rule: [SKILL.md](./strict.md) Step 2). Scoped tiering puts Tier 1 cost only on files that can cause Tier 1 damage. The walk is a text-search heuristic, not a call graph, so unresolved cases escalate to Tier 1.
 
 ## Per-file tier assignment
 
@@ -53,7 +53,7 @@ Escalate only what the mechanism can reach (e.g. `plugins.<name>` → `plugins/`
 
 ## What each part owes
 
-Per-file gates follow [SKILL.md](../SKILL.md) Step 2 Axis 1. The **whole diff** at every tier owes: static gate, full existing regression, `run.py check` (`LOCK=N/A` only when whole diff is Tier 3), and one replay command.
+Per-file gates follow [SKILL.md](./strict.md) Step 2 Axis 1. The **whole diff** at every tier owes: static gate, full existing regression, `run.py check` (`LOCK=N/A` only when whole diff is Tier 3), and one replay command.
 
 ## Task Card evidence
 

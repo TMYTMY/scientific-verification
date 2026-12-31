@@ -1,117 +1,172 @@
+"""Real Playwright Chromium integration tests for harness/web_check.py.
+
+Run separately: python3 -B harness/integration_runtime.py
+"""
+import functools
+import http.server
+import json
+import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
-from test_task_airflow import Base, DagBagTests, REAL_PYTHON
-from test_task_web import TaskWebTests, browser_config, by_name, task_web, write
+CLI = Path(__file__).resolve().with_name("run.py")
 
 
-class DagRuntime(Base):
-    dagbag = DagBagTests.dagbag
-
-    def test_real_venv_dagbag_passes(self):
-        got = self.dagbag({"dagbag": True})
-        self.assertEqual(got["status"], "pass")
-        self.assertIn("sv_harness_dummy", got["detail"])
-        self.assertIn("import error", got["detail"])
-        self.assertIn("no project code parsed", got["detail"])
-
-    def test_explicit_python_and_options_pass(self):
-        got = self.dagbag({"dagbag": {"enabled": True, "python": REAL_PYTHON, "timeout_seconds": 90}})
-        self.assertEqual(got["status"], "pass")
-
-    def test_dagbag_does_not_execute_project_code(self):
-        marker = self.root / "marker.txt"
-        src = (
-            "from datetime import datetime, timezone\n"
-            "from pathlib import Path\n"
-            "from airflow import DAG\n"
-            "\n"
-            'Path(%r).write_text("imported", encoding="utf-8")\n'
-            'with DAG(dag_id="side_effect", start_date=datetime(2026, 1, 1, tzinfo=timezone.utc), schedule="@daily", catchup=False) as dag:\n'
-            "    pass\n" % str(marker)
-        )
-        self.write("dags/side_effect.py", src)
-        got = self.dagbag({"dagbag": True}, ["dags/side_effect.py"])
-        self.assertEqual(got["status"], "pass")
-        self.assertFalse(marker.exists())
+def write(base, rel, text):
+    p = Path(base) / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8")
+    return p
 
 
-class BrowserRuntime(unittest.TestCase):
-    assert_shape = TaskWebTests.assert_shape
-    make_good_site = TaskWebTests.make_good_site
+class _AppHandler(http.server.BaseHTTPRequestHandler):
+    state = {"saved": "initial"}
 
-    def test_real_browser_good_site_passes_all_checks(self):
-        cfg = browser_config(
-            interactions=[
-                {"name": "counter", "page": "index.html", "actions": [
-                    {"action": "click", "selector": "#inc"},
-                    {"action": "click", "selector": "#inc"},
-                    {"action": "expect_text", "selector": "#count", "text": "2"}]},
-                {"name": "form", "page": "index.html", "actions": [
-                    {"action": "fill", "selector": "#name", "value": "Ada"},
-                    {"action": "select", "selector": "#color", "value": "blue"},
-                    {"action": "click", "selector": "#greet"},
-                    {"action": "expect_text", "selector": "#greeting", "text": "Hello Ada"},
-                    {"action": "expect_value", "selector": "#name", "value": "Ada"},
-                    {"action": "expect_visible", "selector": "#greeting"}]},
-            ],
-            api_fixtures=[
-                {"name": "hello renders", "page": "index.html",
-                 "routes": [{"url": "**/api/hello", "method": "GET", "status": 200, "json": {"message": "hi"}}],
-                 "actions": [{"action": "click", "selector": "#load"},
-                             {"action": "expect_text", "selector": "#result", "text": "hi"}]},
-                {"name": "request assertion", "page": "index.html",
-                 "routes": {"**/api/check": {"status": 201, "json": {"ok": True, "items": [1, 2]}}},
-                 "request": {"url": "/api/check", "method": "POST", "json": {"x": 1}},
-                 "expect": {"status": 201, "json_contains": {"ok": True}, "text_contains": "items"}},
-            ])
-        self.assertIsNotNone(cfg, "Playwright required for integration tests")
-        base = self.make_good_site()
-        results = task_web.run(base, ["index.html"], cfg)
-        self.assert_shape(results)
-        checks = by_name(results)
-        for name in ("browser_engine", "browser_page_load", "browser_blank", "browser_mobile_overflow",
-                     "browser_console_errors", "browser_external_network", "browser_interactions",
-                     "browser_api_fixtures"):
-            self.assertEqual(checks[name]["status"], "pass", (name, checks[name]))
-        self.assertIn("chromium", checks["browser_engine"]["detail"])
+    def log_message(self, fmt, *args):
+        return
 
-    def test_real_browser_bad_site_fails_each_behavior(self):
-        cfg = browser_config(
-            interactions=[{"name": "wrong counter", "page": "wide.html", "actions": [
-                {"action": "click", "selector": "#btn"},
-                {"action": "expect_text", "selector": "#out", "text": "9"}]}],
-            api_fixtures=[{"name": "wrong expectation", "page": "wide.html",
-                           "routes": [{"url": "**/api/x", "status": 200, "json": {"ok": True}}],
-                           "request": {"url": "/api/x"},
-                           "expect": {"status": 500, "json": {"ok": False}}}])
-        self.assertIsNotNone(cfg, "Playwright required for integration tests")
-        tmp = tempfile.TemporaryDirectory(prefix="task-web-bad-browser-")
-        self.addCleanup(tmp.cleanup)
-        base = Path(tmp.name)
-        write(base, "wide.html", """<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
-<style>.wide{width:800px;height:20px;background:red}</style></head><body>
-<h1>Wide</h1><div class="wide"></div>
-<img src="https://example.invalid/pixel.png" alt="remote">
-<button id="btn" type="button">Go</button><span id="out">0</span>
-<script>console.error('boom'); document.getElementById('btn').addEventListener('click', function () { document.getElementById('out').textContent = '1'; });</script>
-</body></html>""")
-        write(base, "blank.html", "<!doctype html><html><body></body></html>")
-        results = task_web.run(base, ["wide.html", "blank.html"], cfg)
-        self.assert_shape(results)
-        checks = by_name(results)
-        self.assertEqual(checks["browser_page_load"]["status"], "pass")
-        self.assertEqual(checks["browser_blank"]["status"], "fail")
-        self.assertEqual(checks["browser_mobile_overflow"]["status"], "fail")
-        self.assertEqual(checks["browser_console_errors"]["status"], "fail")
-        self.assertEqual(checks["browser_external_network"]["status"], "fail")
-        self.assertIn("blocked", checks["browser_external_network"]["detail"])
-        self.assertIn("example.invalid", checks["browser_external_network"]["detail"])
-        self.assertEqual(checks["browser_interactions"]["status"], "fail")
-        self.assertEqual(checks["browser_api_fixtures"]["status"], "fail")
+    def do_GET(self):
+        if self.path == "/":
+            body = """<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body><h1>Good Market</h1><div id="val">%s</div>
+<button id="save" type="button">Save</button>
+<script>
+document.getElementById('save').addEventListener('click', async () => {
+  await fetch('/api/save', {method: 'POST'});
+  document.getElementById('val').textContent = 'persisted';
+});
+</script></body></html>""" % self.state["saved"]
+            data = body.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        elif self.path == "/api/board":
+            data = b'{"error":"boom"}'
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        elif self.path == "/bad":
+            body = """<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>html,body{margin:0;overflow-x:hidden}.row{position:relative}.off{position:absolute;left:500px;width:120px;height:40px}</style></head>
+<body><h1>Bad</h1><img src="/missing.png" alt="broken"><button class="off" type="button">Clipped</button>
+<img src="https://example.invalid/pixel.png" alt="ext">
+<script>console.error('boom'); console.warn('Hydration failed because server HTML did not match'); fetch('/api/board');</script>
+</body></html>"""
+            data = body.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        elif self.path == "/next-err":
+            data = b"<!doctype html><html><body>Application error: a client-side exception has occurred.</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 0:
+            self.rfile.read(length)
+        if self.path == "/api/save":
+            self.state["saved"] = "persisted"
+            data = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+
+class WebRuntimeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AppHandler)
+        cls.url = "http://127.0.0.1:%d" % cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def test_good_route_with_reload_persistence(self):
+        _AppHandler.state["saved"] = "initial"
+        with tempfile.TemporaryDirectory() as td:
+            spec = write(td, "spec.json", json.dumps({
+                "interactions": [{
+                    "name": "save persists across reload",
+                    "route": "/",
+                    "actions": [
+                        {"action": "click", "selector": "#save"},
+                        {"action": "expect_text", "selector": "#val", "text": "persisted"},
+                    ],
+                    "after_reload": [
+                        {"action": "expect_text", "selector": "#val", "text": "persisted"},
+                    ],
+                }]
+            }))
+            p = subprocess.run(
+                [sys.executable, "-B", str(CLI), "--repo", td, "web",
+                 "--url", self.url, "--routes", "/", "--reload", "--spec", str(spec), "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            rep = json.loads(p.stdout)
+            self.assertEqual(rep["verdict"], "pass")
+            by_name = {c["name"]: c for c in rep["checks"]}
+            self.assertEqual(by_name["interactions"]["status"], "pass")
+            self.assertEqual(by_name["reload_persistence"]["status"], "pass")
+
+    def test_bad_route_catches_overflow_hide_broken_img_hydration_500_ext(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = subprocess.run(
+                [sys.executable, "-B", str(CLI), "--repo", td, "web",
+                 "--url", self.url, "--routes", "/bad", "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            rep = json.loads(p.stdout)
+            by_name = {c["name"]: c for c in rep["checks"]}
+            self.assertEqual(by_name["broken_images"]["status"], "fail")
+            self.assertEqual(by_name["console_and_hydration"]["status"], "fail")
+            self.assertIn("hydration", by_name["console_and_hydration"]["detail"].lower())
+            self.assertEqual(by_name["network_errors"]["status"], "fail")
+            self.assertIn("HTTP 500", by_name["network_errors"]["detail"])
+            self.assertEqual(by_name["external_network"]["status"], "fail")
+            self.assertEqual(by_name["layout_and_overflow"]["status"], "fail")
+            self.assertIn("clipped interactive control", by_name["layout_and_overflow"]["detail"])
+
+    def test_nextjs_error_page_fails_page_load(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = subprocess.run(
+                [sys.executable, "-B", str(CLI), "--repo", td, "web",
+                 "--url", self.url, "--routes", "/next-err", "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            by_name = {c["name"]: c for c in json.loads(p.stdout)["checks"]}
+            self.assertEqual(by_name["page_load"]["status"], "fail")
+            self.assertIn("Next.js error", by_name["page_load"]["detail"])
 
 
 if __name__ == "__main__":
-    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(cls) for cls in (DagRuntime, BrowserRuntime))
-    raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
+    unittest.main(verbosity=2)

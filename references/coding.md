@@ -1,6 +1,6 @@
 # Coding verification detail (references/coding.md)
 
-Pure code & code half of mixed tasks. Shared rules / Gate 0A–0B: [SKILL.md](../SKILL.md).
+Pure code & code half of mixed tasks. Shared rules / Gate 0A–0B: [SKILL.md](./strict.md).
 
 ## The five checks
 
@@ -8,7 +8,7 @@ Order matches `LOCK`: **write tests → lock → impl → mutate after green**. 
 
 ### 1. Write required acceptance and lock (Gate 0A)
 
-Write all required acceptance in one pass (Tier 1: Gate 0 + Gate 1 + Gate 2; Tier 2: Gate 0 + Gate 1 or Gate 2) → prove pre-lock behaviour per [SKILL.md](../SKILL.md) Gate 0A → `python <skill>/harness/run.py lock <test files...>` (no WIP commit).
+Write all required acceptance in one pass (Tier 1: Gate 0 + Gate 1 + Gate 2; Tier 2: Gate 0 + Gate 1 or Gate 2) → prove pre-lock behaviour per [SKILL.md](./strict.md) Gate 0A → `python <skill>/harness/run.py lock <test files...>` (no WIP commit).
 
 ### 2. Static gate (0 errors)
 
@@ -42,7 +42,7 @@ Run related suites before 0B (report real `passed` count).
 
 ### 5. Gate 0B, blast radius, anti-cheat scan
 
-- **0B**: target billing, auth, state machines, core algos, boundaries ([SKILL.md](../SKILL.md) Gate 0B).
+- **0B**: target billing, auth, state machines, core algos, boundaries ([SKILL.md](./strict.md) Gate 0B).
 - **Blast radius**: check `run.py check` `worktree` list (`PRE_HASHES` ok; task files only). Scratch in `.agents/scratch/`; note deliberate T1 verifiers.
 - **No debug traces**: no `print`, `console.log`, `debugger`, or commented-out blocks.
 

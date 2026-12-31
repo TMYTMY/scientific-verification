@@ -2,6 +2,20 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
+## v5.0.0
+
+Release requirements: `selftest`: 96/96, 0/41, 139/139 scenarios; `selftest --meta`: 65/65.
+
+### Changed — lean stateless verification + escaped-bug learning loop
+
+- **Removed v4.0.0 task ceremony**: dropped `begin`/`verify`/`finish`/`checkpoint`/`abandon`/`review` (`task.py`), the 1,747-line `task_airflow.py` dummy DagBag probe, `task_data.py`, `task_web.py`, and `SV_LOCAL_TASK_REPOS`.
+- **Added `run.py web`**: real Chromium smoke checks for both **Next.js / local dev servers** (`--url`, `--routes`, `--start`, `--reload`, `--allow-read-host`) and **static HTML+JS sites** (auto-skips `.js/.css/.ts` args). Catches Next.js error overlays, React hydration mismatches, broken `<img>` CDN assets, `/api/*` 4xx/5xx, 390px horizontal overflow, clipped interactive controls hidden behind `overflow-x: hidden`, and state loss across `page.reload()`. Allows loopback WebSockets (Next.js HMR); always aborts external non-GET mutations.
+- **Added `run.py data`**: one-shot **Tableau vs SQL CSV reconciliation** (`--compare` with exact `Decimal` sums, date coverage, duplicate/NULL keys, top N mismatched groups), **20ms SQL hazard lint** (`--sql` splitting hard failures from non-blocking notices; `--strict-sql` escalates notices), and **formal offline CSV contracts** (`--config`, where passing `fanout` clears `join-verify-key-uniqueness`).
+- **Added `run.py dag`**: lean <100ms stateless AST checker (dynamic `start_date`, cycles, duplicate `task_id`, conflicting schedules / catchup bounds, non-docstring idempotency & hard-coded date checks; helper modules pass).
+- **Added `run.py learn`**: local-only escaped-bug ledger (`.agents/sv-ledger.jsonl`), hard-capped 15-entry `.agents/lessons.md` (anti-Context-Rot), `--graduate` retirement, and `--stats` bi-weekly review dashboard.
+- **Added `run.py scan` & `sv-gate` `fast_repos` mode**: stateless anti-cheat scan + high-risk path escalation (`auth`, `billing`, `migrations`, `.github/workflows/`, approved `tier1-scope.md`). `sv-gate` adds `_norm_repo` (`realpath` + `normcase`) fixing macOS/Windows path drift, skips `_auto_snapshot` in `fast_repos`, and falls through cleanly when a Strict `LOCK` exists.
+- **CI, installer & docs**: `install.sh` now runs `unittest discover -s harness`; trimmed `SKILL.md` to ~600 tokens for fast models (e.g. DeepSeek 4.1 Flash); restored Tier 1/2/3 & start-rule tables in `references/strict.md` and fixed broken `../SKILL.md` links across `references/*.md`.
+
 ## v4.0.0
 
 Release requirements: `selftest`: 96/96, 0/41, 139/139 scenarios; `selftest --meta`: 65/65.

@@ -50,6 +50,15 @@ Escape hatches:
 - `[sv-skip: <reason>]` anywhere in the command — allowed, logged. An empty reason is blocked.
 - `$HERMES_HOME/sv-gate.json` → `{"exempt_repos": ["/abs/path", ...]}` — allowed, logged.
 
+## Fast mode (`fast_repos`, v5.0.0)
+
+Opt non-deploying dev repos (e.g. Next.js or static web repos) into stateless anti-cheat checks on commit without auto-snapshotting:
+
+- Configure `"fast_repos": ["/abs/path/to/repo"]` in `$HERMES_HOME/sv-gate.json` or env var `SV_FAST_REPOS` (OS path-separator delimited). Paths are normalized with `realpath` + `normcase` (cross-platform macOS/Windows safe).
+- `_auto_snapshot` skips `fast_repos` (zero `.agents/scratch/sv-state.json` churn).
+- On `git commit`, `sv-gate` runs `run.py scan --json --commit-set`: clean → `fast-pass`, anti-cheat hits → `fast-blocked`, high-risk paths (`auth`, `billing`, `migrations`, `.github/workflows/`, approved `tier1-scope.md`) → `fast-escalated` (requiring Strict).
+- If a Strict `LOCK` already exists in the repo, `sv-gate` falls through cleanly to the full Strict gate.
+
 `execute_code` is covered by parsing the Python with `ast`: string literals (docstrings excluded),
 single-assignment constant variables, f-strings, `+`/`%`/`.format()` expressions, and command
 lists/tuples (preserving non-constant elements as dynamic placeholders so `subprocess.run(["git",

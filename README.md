@@ -5,9 +5,19 @@ determinism** — instead of "eyeball review" and "should be fine".
 
 An agent skill (Hermes / Claude Code / Codex / Cursor compatible): a delivery gate for coding and data work.
 
-## Version 4: task verification
+## Version 5: fast stateless checks + Strict gate
 
-Use [the task workflow](references/task.md) for low-risk local changes. Use [Strict](references/strict.md) before high-risk work. The original snapshot, lock and check interface below remains available; it is not the Standard task workflow. Task cards separate optional omissions from unresolved evidence. A passing card covers only the checks run.
+`v5.0.0` replaces the heavy v4 task state machine with 5 stateless, zero-config commands (while keeping the full Strict `snapshot → lock → check` gate for high-risk work):
+
+| Command | Purpose |
+|---|---|
+| `python harness/run.py web --url http://127.0.0.1:3000 --routes / /market --reload` | Real Chromium smoke check for **Next.js / local dev servers** (or `web . --browser` for static HTML+JS): catches error overlays, hydration mismatches, broken CDN images, `/api/*` 4xx/5xx, 390px overflow, clipped controls under `overflow-x: hidden`, and reload state loss |
+| `python harness/run.py data --compare tableau.csv sql.csv --key date,ch --sum gmv --tol 0.01` | <1s Tableau vs SQL CSV diff (`--sql` for 20ms hazard lint; `--config` for formal contracts) |
+| `python harness/run.py dag dags/foo.py` | <100ms stateless Airflow DAG AST check |
+| `python harness/run.py scan` | Stateless anti-cheat scan + high-risk path escalation (powers `sv-gate` `fast_repos`) |
+| `python harness/run.py learn --escaped --domain web --blindspot browser-only --guard <test>` | Escaped-bug ledger + hard-capped 15-lesson `.agents/lessons.md` + `--stats` review |
+
+High-risk work (money, auth, DB migrations, CI workflows, external/financial reports) uses [references/strict.md](references/strict.md).
 
 ## The four pillars
 

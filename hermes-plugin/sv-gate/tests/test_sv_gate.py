@@ -1440,6 +1440,123 @@ class SvGateTest(unittest.TestCase):
         self.assertEqual(mm[0]["env_home"], other_home)
         self.assertEqual(mm[0]["inferred_home"], prof)
 
+    def _seed_repo(self, files):
+        repo = make_repo()
+        for rel, content in files.items():
+            full = os.path.join(repo, *rel.split("/"))
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8") as fh:
+                fh.write(content)
+        run(["git", "add", "-A"], cwd=repo)
+        run(["git", "commit", "-qm", "seed"], cwd=repo)
+        return repo
+
+    def test_t66_fast_repos_clean_commit_passes_without_snapshot(self):
+        repo = self._seed_repo({"app.ts": "export const x = 1;\n"})
+        saved = os.environ.get("SV_FAST_REPOS")
+        os.environ["SV_FAST_REPOS"] = repo
+        try:
+            with open(os.path.join(repo, "app.ts"), "w", encoding="utf-8") as fh:
+                fh.write("export const x = 2;\n")
+            run(["git", "add", "app.ts"], cwd=repo)
+            self.assertIsNone(self.gate('git commit -m "ok"', workdir=repo))
+        finally:
+            if saved is None:
+                os.environ.pop("SV_FAST_REPOS", None)
+            else:
+                os.environ["SV_FAST_REPOS"] = saved
+        self.assertFalse(os.path.exists(os.path.join(repo, ".agents", "scratch", "sv-state.json")))
+
+    def test_t67_fast_repos_blocks_as_any_and_deleted_expect(self):
+        repo = self._seed_repo({"app.ts": "export const x = 1;\n", "app.test.ts": "expect(1).toBe(1);\nexpect(2).toBe(2);\n"})
+        saved = os.environ.get("SV_FAST_REPOS")
+        os.environ["SV_FAST_REPOS"] = repo
+        try:
+            with open(os.path.join(repo, "app.ts"), "w", encoding="utf-8") as fh:
+                fh.write("export const x = (1 as any);\n")
+            with open(os.path.join(repo, "app.test.ts"), "w", encoding="utf-8") as fh:
+                fh.write("expect(1).toBe(1);\n")
+            run(["git", "add", "app.ts", "app.test.ts"], cwd=repo)
+            blocked = self.gate('git commit -m "cheat"', workdir=repo)
+            self.assertIsInstance(blocked, dict)
+            self.assertEqual(blocked["action"], "block")
+            self.assertIn("fast scan BLOCKED", blocked["message"])
+        finally:
+            if saved is None:
+                os.environ.pop("SV_FAST_REPOS", None)
+            else:
+                os.environ["SV_FAST_REPOS"] = saved
+
+    def test_t68_fast_repos_escalates_high_risk_paths_to_strict(self):
+        repo = self._seed_repo({"app.ts": "export const x = 1;\n"})
+        saved = os.environ.get("SV_FAST_REPOS")
+        os.environ["SV_FAST_REPOS"] = repo
+        try:
+            auth_p = os.path.join(repo, "app", "api", "auth", "route.ts")
+            os.makedirs(os.path.dirname(auth_p), exist_ok=True)
+            with open(auth_p, "w", encoding="utf-8") as fh:
+                fh.write("export async function POST() { return null; }\n")
+            run(["git", "add", "app/api/auth/route.ts"], cwd=repo)
+            blocked = self.gate('git commit -m "auth"', workdir=repo)
+            self.assertIsInstance(blocked, dict)
+            self.assertEqual(blocked["action"], "block")
+            self.assertIn("ESCALATED to Strict", blocked["message"])
+        finally:
+            if saved is None:
+                os.environ.pop("SV_FAST_REPOS", None)
+            else:
+                os.environ["SV_FAST_REPOS"] = saved
+
+    def test_t69_fast_repos_falls_through_when_strict_lock_exists(self):
+        repo = self._seed_repo({"app.py": "x = 1\n", "tests/test_a.py": "def test_a():\n    assert 1 == 1\n"})
+        saved = os.environ.get("SV_FAST_REPOS")
+        os.environ["SV_FAST_REPOS"] = repo
+        try:
+            self.assertEqual(run([sys.executable, "-B", HARNESS, "snapshot"], cwd=repo).returncode, 0)
+            self.assertEqual(run([sys.executable, "-B", HARNESS, "lock", "tests/test_a.py"], cwd=repo).returncode, 0)
+            with open(os.path.join(repo, "app.py"), "w", encoding="utf-8") as fh:
+                fh.write("x = 2\n")
+            run(["git", "add", "app.py"], cwd=repo)
+            self.assertIsNone(self.gate('git commit -m "strict"', workdir=repo))
+        finally:
+            if saved is None:
+                os.environ.pop("SV_FAST_REPOS", None)
+            else:
+                os.environ["SV_FAST_REPOS"] = saved
+
+    def test_t70_fast_repos_normalizes_symlink_and_trailing_slash(self):
+        repo = self._seed_repo({"app.ts": "export const x = 1;\n"})
+        saved = os.environ.get("SV_FAST_REPOS")
+        if os.name != "nt":
+            link = os.path.join(self.tmp, "repo-link")
+            os.symlink(repo, link)
+            os.environ["SV_FAST_REPOS"] = link + os.sep
+        else:
+            os.environ["SV_FAST_REPOS"] = repo + os.sep
+        try:
+            with open(os.path.join(repo, "app.ts"), "w", encoding="utf-8") as fh:
+                fh.write("export const x = 2;\n")
+            run(["git", "add", "app.ts"], cwd=repo)
+            self.assertIsNone(self.gate('git commit -m "norm"', workdir=repo))
+        finally:
+            if saved is None:
+                os.environ.pop("SV_FAST_REPOS", None)
+            else:
+                os.environ["SV_FAST_REPOS"] = saved
+
+    def test_t71_fast_repos_skips_auto_snapshot(self):
+        repo = self._seed_repo({"app.ts": "export const x = 1;\n"})
+        saved = os.environ.get("SV_FAST_REPOS")
+        os.environ["SV_FAST_REPOS"] = repo
+        try:
+            self.mod._auto_snapshot(repo, "s-fast", "write_file", trigger="app.ts")
+            self.assertFalse(os.path.exists(os.path.join(repo, ".agents", "scratch", "sv-state.json")))
+        finally:
+            if saved is None:
+                os.environ.pop("SV_FAST_REPOS", None)
+            else:
+                os.environ["SV_FAST_REPOS"] = saved
+
 
 if __name__ == "__main__":
     unittest.main()

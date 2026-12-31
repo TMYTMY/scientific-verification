@@ -1,25 +1,43 @@
 ---
 name: scientific-verification
-description: "Use when verifying code or data before delivery."
-version: 4.0.0
+description: "Use when verifying code, web apps, SQL/Tableau reconciliations, or Airflow DAGs before delivery."
+version: 5.0.0
 author: "TMYTMY"
 license: MIT
 platforms: [linux, macos, windows]
 metadata:
   hermes:
-    tags: [verification, falsifiability, reconciliation, hitl-reduction]
+    tags: [verification, falsifiability, reconciliation, web-smoke, hitl-reduction]
     category: productivity
 ---
 
-# Scientific Verification Gate v4.0.0 — task verification
+# Scientific Verification Gate v5.0.0
 
-Run `python <skill>/harness/run.py` from the project. Append the commands below. Pick by consequence, not file size.
+Run `python <skill>/harness/run.py` from the project. Pick the lightest check that proves reality; escalate only for high-risk work.
 
-- **Explore**: disposable local investigation, UI experiments or ad-hoc SQL. No SV paperwork. Not verified. Reclassify before anyone relies on it.
-- **Standard**: on a clean worktree run `begin "goal"` once before edits. For bug fixes reproduce the failure first. Use `verify --test python -m unittest discover` at delivery (substitute the approved offline test command). Read the generated card and unresolved checks. Repeat after fixes. Use `finish` to archive verified work. See [task workflow](references/task.md) for local checkpoints, trusted configuration and limits.
-- **Strict**: production, deployment, money, auth, migrations, external reports, critical algorithms, unattended high-risk work or uncertain impact. Before implementation follow [Strict](references/strict.md), Tier 1: snapshot, prove failure, lock acceptance, implement, independently recompute, test invariants and mutation, replay and check. Never backdate evidence. If risk rises, stop and re-establish a clean pre-change baseline separately. Never discard existing work.
+## Claim types
+- **Decidable** (types, exit codes, schema, counts, sums, DOM, HTTP status): machine verifies 100%.
+- **Semi-decidable** (perf, metric definitions, attribution): machine prints numbers; use approved threshold or ask.
+- **Non-decidable** (aesthetics, strategy, priority): human only — never pretend a machine verified it.
 
-## Verification
-Only claim what actually ran. Check numbers independently. Missing evidence is not success. Use approved metric definitions; ask before deciding business thresholds or making external or destructive changes. No automated check grants release authority.
+## Everyday commands (stateless, zero config)
+If `.agents/lessons.md` exists, read it first (<=15 active rules).
+
+| Task | Command / rule | Ref |
+|---|---|---|
+| **SQL quick answer** | Embed `rows`, `distinct_pk`, `null_keys`, `max_ts`, TZ in the same query (0 extra round-trips) | [data.md](references/data.md) |
+| **SQL hazard lint** | `data --sql query.sql` (hard bugs fail; notices warn) | [data.md](references/data.md) |
+| **Tableau vs SQL diff** | `data --compare tableau.csv sql.csv --key date,ch --sum gmv --tol 0.01` | [data.md](references/data.md) |
+| **Next.js / dev server** | `web --url http://127.0.0.1:3000 --routes / /market --browser --reload` | [web.md](references/web.md) |
+| **Static HTML+JS** | `web . --browser` | [web.md](references/web.md) |
+| **Airflow DAG** | `dag dags/foo.py` (<100ms AST check; real import tests live in pytest) | [dag.md](references/dag.md) |
+| **Anti-cheat / fast commit** | `scan` (checks escape hatches, removed asserts, high-risk paths) | [strict.md](references/strict.md) |
+| **Escaped bug loop** | `learn --escaped --domain web --blindspot <tag> --guard <test> --lesson "<rule>"` | [learn.md](references/learn.md) |
+
+## High-risk work → Strict
+Money, auth, DB migrations, prod deploy, CI workflows, external/financial reports, core algorithms, or uncertain blast radius: follow [Strict](references/strict.md) (`snapshot → Gate 0A Red → lock → implement → Gate 1/2 → Gate 0B mutation → check`).
+
+## Red lines
+Only claim what actually ran. Never mask bugs with `as any`, `@ts-ignore`, empty `catch {}`, `overflow-x: hidden`, or relaxed asserts. Tool errors stop the run; never edit app code to appease a broken check. No automated check grants release authority.
 
 **Not covered**: Gate 1 path independence, Gate 2 invariant choice, Gate 0B mutation, dependency walk, metric definitions, HITL decisions, regex heuristics.

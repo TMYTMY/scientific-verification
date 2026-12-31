@@ -345,6 +345,108 @@ def _emit(args, obj, line):
     print(json.dumps(obj, ensure_ascii=True, indent=1) if getattr(args, "json", False) else line)
 
 
+_HIGH_RISK_SEG = None
+
+
+def _is_high_risk_path(path):
+    """Return True if *path* touches security/money/migration/CI paths (excluding tests and plain docs)."""
+    import re
+    global _HIGH_RISK_SEG
+    if _HIGH_RISK_SEG is None:
+        _HIGH_RISK_SEG = re.compile(
+            r"(?:^|[/._-])(?:prod|production|deploy|billing|revenue|payment|payroll|"
+            r"money|financial|auth|authentication|authorization|credential|migrations?|release)(?:$|[/._-])",
+            re.I,
+        )
+    norm = path.replace("\\", "/")
+    low = norm.lower()
+    if low.startswith(".github/workflows/"):
+        return True
+    if low.endswith((".md", ".rst", ".txt")):
+        return False
+    base = os.path.basename(low)
+    parts = low.split("/")
+    if any(p in ("tests", "__tests__", "test") for p in parts[:-1]):
+        return False
+    if (base.startswith("test_") or base.endswith(("_test.py", "_test.go", ".test.ts", ".test.tsx",
+                                                     ".test.js", ".test.jsx", ".spec.ts", ".spec.tsx",
+                                                     ".spec.js", ".spec.jsx"))):
+        return False
+    return bool(_HIGH_RISK_SEG.search(norm))
+
+
+def cmd_scan(args):
+    """Stateless anti-cheat scan + high-risk path escalation check (used by sv-gate fast_repos)."""
+    t_all = time.perf_counter()
+    root, is_git = _root(args)
+    if not is_git:
+        return _die("not a git repository: %s" % root)
+    commit_set = None
+    if args.commit_set:
+        commit_set, code = _load_commit_set(args.commit_set)
+        if commit_set is None:
+            return code
+    cur_head = gitio.head(root)
+    base = cur_head if cur_head else None
+    try:
+        res = scanners.scan(root, base, pre_hashes={}, include_docs=args.include_docs,
+                            exclude=args.exclude, commit_set=commit_set, cur_head=cur_head)
+    except gitio.GitError as e:
+        return _die(str(e))
+    mf = manifest.inspect(root, cur_head=cur_head)
+    changed = list(res.get("changed") or [])
+    new_untracked = list(res.get("new_untracked") or [])
+    # In commit_set mode, focus escalation on files actually entering the commit.
+    if commit_set is not None and not commit_set.get("all"):
+        scope = set(commit_set.get("paths") or [])
+    else:
+        scope = set(changed) | set(new_untracked)
+    escalate_paths = sorted(p for p in scope if _is_high_risk_path(p))
+    if mf.get("state") == "approved":
+        for p in sorted(scope):
+            for pref in mf.get("prefixes") or []:
+                if p == pref or p.startswith(pref):
+                    if p not in escalate_paths:
+                        escalate_paths.append(p)
+    template_touched = sorted(p for p in scope if p.replace("\\", "/").startswith(manifest.TEMPLATES + "/"))
+    added_hits = res["added"]["hits"]
+    removed_hits = res["removed"]["hits"]
+    if escalate_paths or template_touched:
+        verdict = "escalate"
+    elif added_hits or removed_hits:
+        verdict = "fail"
+    else:
+        verdict = "pass"
+    report = dict(
+        harness=VERSION, repo=root, verdict=verdict,
+        escalate_paths=escalate_paths, template_touched=template_touched,
+        checks=dict(
+            scan_added=dict(status="fail" if added_hits else "pass", hits=added_hits,
+                            skipped_undecodable=res["skipped_undecodable"]),
+            scan_removed=dict(status="fail" if removed_hits else "pass",
+                              removed_assertion_lines=len(removed_hits), hits=removed_hits),
+            manifest=dict(state=mf.get("state"), reasons=mf.get("reasons") or []),
+        ),
+        paths=sorted(scope),
+        ms=_ms(t_all),
+    )
+    if args.json:
+        print(json.dumps(report, indent=1, ensure_ascii=True))
+    else:
+        if verdict == "escalate":
+            targets = escalate_paths + template_touched
+            print("ESCALATE high-risk path(s): %s" % ", ".join(targets[:8]))
+            print("Next: run Strict gates (snapshot -> lock -> check)")
+        elif verdict == "fail":
+            for h in added_hits[:8]:
+                print("FAIL scan_added   %s:%d [%s] %s" % (h["path"], h["line"], h["rule"], h["text"]))
+            for h in removed_hits[:8]:
+                print("FAIL scan_removed %s:%d %s" % (h["from_path"], h["old_line"], h["text"]))
+        else:
+            print("PASS scan (%d file(s), 0 hits) in %.0f ms" % (len(scope), report["ms"]))
+    return 0 if verdict == "pass" else 1
+
+
 def main(argv=None):
     for s in (sys.stdout, sys.stderr):
         try:
@@ -355,8 +457,6 @@ def main(argv=None):
     ap.add_argument("--repo", default=".", help="project directory (default: current directory)")
     ap.add_argument("--version", action="version", version=VERSION)
     sub = ap.add_subparsers(dest="cmd")
-    from task import register
-    register(sub)
     p = sub.add_parser("snapshot", help="record BASE / PRE_STATUS / PRE_HASHES before any work")
     p.add_argument("--json", action="store_true")
     p.add_argument("--tier3", action="store_true", help="record pure Tier 3 (no LOCK required) in snapshot state")
@@ -382,18 +482,39 @@ def main(argv=None):
     p.add_argument("--include-docs", action="store_true", help="also scan .md/.rst/.txt prose files")
     p.add_argument("--exclude", action="append", default=[], metavar="GLOB",
                    help="skip paths matching GLOB (reported in the output; every exclusion needs a reason)")
+    p = sub.add_parser("scan", help="stateless anti-cheat scan + high-risk path escalation check")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--commit-set", metavar="FILE", help="JSON commit-set file (for sv-gate fast_repos)")
+    p.add_argument("--include-docs", action="store_true")
+    p.add_argument("--exclude", action="append", default=[], metavar="GLOB")
     p = sub.add_parser("selftest", help="score the harness against its locked defect corpus")
     p.add_argument("--json", action="store_true")
     p.add_argument("--meta", action="store_true", help="also mutate the harness itself and require selftest to fail")
+    web_check = importlib.import_module("web_check")
+    data_check = importlib.import_module("data_check")
+    dag_check = importlib.import_module("dag_check")
+    learn = importlib.import_module("learn")
+    web_check.register(sub)
+    data_check.register(sub)
+    dag_check.register(sub)
+    learn.register(sub)
     args = ap.parse_args(argv)
-    if hasattr(args, "task_handler"):
-        return args.task_handler(args)
     if args.cmd == "snapshot":
         return cmd_snapshot(args)
     if args.cmd == "lock":
         return cmd_lock(args)
     if args.cmd == "check":
         return cmd_check(args)
+    if args.cmd == "scan":
+        return cmd_scan(args)
+    if args.cmd == "web":
+        return web_check.main(args)
+    if args.cmd == "data":
+        return data_check.main(args)
+    if args.cmd == "dag":
+        return dag_check.main(args)
+    if args.cmd == "learn":
+        return learn.main(args)
     if args.cmd == "selftest":
         import selftest
         return selftest.main(json_out=args.json, meta=args.meta)

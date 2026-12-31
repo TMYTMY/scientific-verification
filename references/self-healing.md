@@ -1,6 +1,6 @@
 # Bounded self-healing (references/self-healing.md)
 
-Load this when a round fails. The cap, hypothesis rule, and circuit-breakers stay in [SKILL.md](../SKILL.md) Procedure step 4.
+Load this when a round fails. The cap, hypothesis rule, and circuit-breakers stay in [SKILL.md](./strict.md) Procedure step 4.
 
 ## Rules
 

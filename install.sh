@@ -159,6 +159,7 @@ def install():
     env = dict(os.environ, SV_GATE_TEST_HARNESS=os.path.join(SKILL_DST, "harness", "run.py"))
     steps = [
         ([sys.executable, "-B", os.path.join(SKILL_DST, "harness", "weight.py")], SKILL_DST, env),
+        ([sys.executable, "-B", "-m", "unittest", "discover", "-s", "harness"], SKILL_DST, env),
         ([sys.executable, "-B", os.path.join(SKILL_DST, "harness", "run.py"), "selftest"], SKILL_DST, env),
         ([sys.executable, "-B", "-m", "unittest", "tests/test_sv_gate.py"], PLUG_DST, env),
     ]
@@ -169,7 +170,7 @@ def install():
             print("install.sh: verification failed (exit %d)" % r.returncode)
             return 1
     warn_if_plugin_disabled()
-    print("install.sh: OK (weight + selftest + plugin tests passed)")
+    print("install.sh: OK (weight + unittest + selftest + plugin tests passed)")
     return 0
 
 
