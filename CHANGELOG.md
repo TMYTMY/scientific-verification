@@ -2,6 +2,13 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
+## Unreleased
+
+### Fixed — installer runs on Windows
+
+- **`install.py`**: installer logic moved out of the `install.sh` heredoc into a cross-platform stdlib script (Python 3.8+); `install.sh` is now a thin wrapper that execs it. Windows installs with `py -3 install.py` (no bash); CI now runs the installer + `--check` drift step on `windows-latest` as well.
+- **Refuses a worktree destination**: the destination guard also catches a `.git` *file* (worktree pointer), so installing over a foreign checkout refuses instead of deleting its `.git`.
+
 ## v5.0.1
 
 Release requirements: `selftest`: 96/96, 0/41, 139/139 scenarios; `selftest --meta`: 65/65.
