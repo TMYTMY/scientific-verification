@@ -108,6 +108,7 @@ mutation itself, the dependency walk, HITL) stays in `SKILL.md`, and the harness
 ```
 SKILL.md                Shared rules: claim types, tiering, the four gates, Task Card, self-healing, HITL boundary
 harness/                Executable checks (run.py), locked defect corpus (mutants/), selftest, backtest, bench
+install.py / install.sh Copy the skill + sv-gate plugin into $HERMES_HOME, verify and drift-check them
 references/coding.md    Pure code: features, bugfixes, refactors, performance, API/UI, CLI, scripts
 references/data.md      Pure data: reports, sheets, dashboards, SQL, reconciliation, metric audits
 references/scoped-tiering.md   Several tiers in one diff: the manifest, the dependency walk, a worked example
@@ -127,6 +128,17 @@ Mixed work (DAG/ETL/pipelines, export scripts, report generators) reads both ref
 ```bash
 git clone https://github.com/TMYTMY/scientific-verification.git ~/.hermes/skills/productivity/scientific-verification
 cd ~/.hermes/skills/productivity/scientific-verification && ./install.sh   # skill already in place; installs the plugin
+```
+
+**Windows (no bash)** — the installer is a plain Python script (stdlib only, Python 3.8+); `install.sh` is a thin
+wrapper around it:
+
+```powershell
+git clone https://github.com/TMYTMY/scientific-verification.git
+cd scientific-verification
+py -3 install.py           # copies skill + sv-gate plugin into %HERMES_HOME% (default %USERPROFILE%\.hermes)
+py -3 install.py --check   # exit 1 on drift between the repo and the installed copy
+py -3 install.py --dry-run # print what would change; writes nothing
 ```
 
 **Other agents** — use `SKILL.md` as a rules file and attach the relevant `references/` file per task type. Keep the
