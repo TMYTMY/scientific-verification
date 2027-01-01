@@ -2,7 +2,9 @@
 
 All notable changes to this skill. Version numbers follow the skill's own frontmatter `version`.
 
-## Unreleased
+## v5.0.2
+
+Release requirements: `selftest`: 96/96, 0/41, 139/139 scenarios; `selftest --meta`: 65/65.
 
 ### Fixed — installer runs on Windows
 

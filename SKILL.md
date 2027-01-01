@@ -1,7 +1,7 @@
 ---
 name: scientific-verification
 description: "Use when verifying code, web apps, SQL/Tableau reconciliations, or Airflow DAGs before delivery."
-version: 5.0.1
+version: 5.0.2
 author: "TMYTMY"
 license: MIT
 platforms: [linux, macos, windows]
@@ -11,7 +11,7 @@ metadata:
     category: productivity
 ---
 
-# Scientific Verification Gate v5.0.1
+# Scientific Verification Gate v5.0.2
 
 Run `python <skill>/harness/run.py` from the project. Pick the lightest check that proves reality; escalate only for high-risk work.
 

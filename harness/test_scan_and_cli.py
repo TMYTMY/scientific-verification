@@ -35,7 +35,7 @@ class ScanAndCliTests(unittest.TestCase):
     def test_version_is_5_0_1(self):
         p = subprocess.run([sys.executable, "-B", str(CLI), "--version"], capture_output=True, text=True)
         self.assertEqual(p.returncode, 0)
-        self.assertEqual((p.stdout or p.stderr).strip(), "5.0.1")
+        self.assertEqual((p.stdout or p.stderr).strip(), "5.0.2")
 
     def test_clean_change_passes(self):
         (self.root / "app.ts").write_text("export const x: number = 2;\n", encoding="utf-8")
